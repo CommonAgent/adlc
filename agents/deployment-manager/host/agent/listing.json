@@ -13,7 +13,7 @@
     {
       "id": "interface-deployer",
       "name": "interface-deployer",
-      "description": "Answers the deployer exchanges: deploy this, what is deployed, how did it go, update it, remove it."
+      "description": "Answers the deployer exchanges: deploy this, what is deployed, how did it go, update it, remove it, and, for an agent admitted to go live, an install ticket into Claude Code or opencode run in the organization's own environment with the AgentMesh Adapter beside it, or the registration of a remote agent's A2A card."
     }
   ]
 }

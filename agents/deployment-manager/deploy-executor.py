@@ -303,6 +303,54 @@ GUARD = f"{FLEET}/deploymgr-guard.mjs"
 SERVICE = f"{FLEET}/deploymgr-service.mjs"
 
 
+HARNESS = f"{FLEET}/deploymgr-harness.mjs"
+
+
+def run_harness_act(r):
+    """The deployer interface's v4 exchanges for an agent admitted to go live
+    (harness-install.mjs): `harness_install` asks for the install ticket into
+    a harness the organization runs, with the adapter beside it; `register`
+    registers a remote agent's A2A card. Neither installs anything from this
+    host. The admission record and the keys it must be signed by come from
+    the control plane's own store, never from the person who asked; the
+    procedure checks the record itself and signs its own record, refusals
+    too. The argfile holds no secret."""
+    rid = r["id"]
+    act = "ticket" if r.get("harness_install") is not None else "register"
+    block = r.get("harness_install") or r.get("register_remote") or {}
+    arg = {
+        "request_id": rid,
+        "admission": block.get("admission"),
+        "admission_keys": block.get("admission_keys") or [],
+        "agent": block.get("agent") or {},
+        "instructed_by": r.get("decided_by") or "the owner",
+    }
+    if act == "ticket":
+        for k in ("harness", "reading", "handle"):
+            if block.get(k) is not None:
+                arg[k] = block[k]
+    else:
+        arg["card_url"] = block.get("card_url")
+    os.makedirs(f"{DM_HOME}/tmp", exist_ok=True)
+    argfile = f"{DM_HOME}/tmp/{act}-{rid[3:15].lower()}.json"
+    with open(argfile, "w") as f:
+        json.dump(arg, f)
+    print(f"[deploy-executor] {rid}: {act} for admission {(block.get('admission') or {}).get('request', '(none)')}", flush=True)
+    try:
+        p = subprocess.run(["node", HARNESS, act, argfile], capture_output=True, text=True, timeout=300)
+        lines = [ln for ln in (p.stdout or "").strip().splitlines() if ln.strip()]
+        result = json.loads(lines[-1]) if lines else {"ok": False, "error": (p.stderr or "no output")[-400:]}
+    except Exception as e:  # noqa: BLE001
+        result = {"ok": False, "error": str(e)[:400]}
+    finally:
+        try:
+            os.remove(argfile)
+        except OSError:
+            pass
+    record = result.pop("record", None)
+    return {"ok": bool(result.get("ok")), "result": result, **({"record": record} if record else {})}
+
+
 def run_container(r):
     """A container agent from a repository (docs/container-agents-plan.md):
     no package, no unix user, no host install. The deployment manager's
@@ -784,6 +832,10 @@ def signed_record(result):
 
 
 def run_one(r):
+    # A ticket or a registration installs nothing here, so neither asks the
+    # audit gate, which holds back packages this host would install.
+    if r.get("harness_install") is not None or r.get("register_remote") is not None:
+        return run_harness_act(r)
     if r.get("container"):
         return run_container(r)
     # Every package install asks the audit gate first: a new install, an
@@ -824,7 +876,8 @@ def run_one(r):
 def is_host_package(r):
     """A package this host's procedure installs or updates (run_one's last
     branch): not a container agent, not a version act, not a person's own."""
-    return not (r.get("container") or r.get("alongside") or r.get("retire") or r.get("tenant"))
+    return not (r.get("container") or r.get("alongside") or r.get("retire") or r.get("tenant")
+                or r.get("harness_install") is not None or r.get("register_remote") is not None)
 
 
 def host_package_job(r):
@@ -1806,7 +1859,9 @@ def one_round(state):
         # project (run_tenant_package), so the queue hands it those too.
         # `versions`: a version kept alongside the current one, or one retired
         # (run_version_act), which an older executor would read as an update.
-        queue = call("/deploy-requests/queue?wait_ms=240000&accepts=container,tenant-package,versions", timeout=250).get("requests", [])
+        # `harness`: an install ticket into a harness the organization runs,
+        # or a remote agent's A2A registration (run_harness_act).
+        queue = call("/deploy-requests/queue?wait_ms=240000&accepts=container,tenant-package,versions,harness", timeout=250).get("requests", [])
     except Exception as e:  # noqa: BLE001
         print(f"[deploy-executor] queue read failed: {e}", flush=True)
         erred = True

@@ -455,3 +455,65 @@ class AVersionActNeedsNoKey(unittest.TestCase):
                 mock.patch.object(ex, "OUTCOMES", os.path.join(self.dir, "o.json")), mock.patch("builtins.print"):
             ex.one_round({"last_report": None, "reported_at": 0.0})
         self.assertTrue(any("versions" in p.split("accepts=")[-1].split(",") for p in asked if "accepts=" in p))
+
+
+class HarnessActs(unittest.TestCase):
+    """A ticket into a harness the organization runs, and a remote agent's A2A
+    registration (harness-install.mjs): each goes to its own procedure with
+    the admission the control plane gave, before the audit gate and the host
+    procedure, and the procedure's signed record comes back beside the
+    result. The argfile is removed whatever happens."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.calls = []
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def fake_run(self, argv, **_kw):
+        with open(argv[-1]) as f:
+            self.calls.append((argv, json.load(f)))
+        out = {"ok": True, "act": argv[2], "record": {"act": argv[2], "signatures": [{"by": "U"}]}}
+        return mock.Mock(stdout=json.dumps(out) + "\n", stderr="", returncode=0)
+
+    def run_req(self, req):
+        with mock.patch.object(ex, "DM_HOME", self.dir), mock.patch.object(ex.subprocess, "run", side_effect=self.fake_run), \
+                mock.patch.object(ex, "audit_refusal", side_effect=AssertionError("no audit gate for a ticket")), mock.patch("builtins.print"):
+            return ex.run_one(req)
+
+    def test_a_ticket_runs_the_harness_procedure_with_the_admission(self):
+        adm = {"request": "REQ-1", "way_in": "adapter"}
+        req = {"id": "dr_TICKET0001", "decided_by": "a@example.com", "harness_install": {
+            "harness": "claude-code", "admission": adm, "admission_keys": ["U" + "A" * 55],
+            "agent": {"repository": "github.com/vercel/vercel-plugin"}, "reading": {"harness": "claude-code"}, "handle": "h"}}
+        outcome = self.run_req(req)
+        argv, arg = self.calls[0]
+        self.assertEqual(argv[:3], ["node", ex.HARNESS, "ticket"])
+        self.assertEqual(arg["admission"], adm)
+        self.assertEqual(arg["harness"], "claude-code")
+        self.assertEqual(arg["instructed_by"], "a@example.com")
+        self.assertEqual(outcome["record"]["act"], "ticket")
+        self.assertNotIn("record", outcome["result"])
+        self.assertFalse(os.path.exists(argv[-1]))
+
+    def test_a_registration_runs_register_with_the_card_address(self):
+        req = {"id": "dr_REGISTER01", "register_remote": {"card_url": "https://x.example/card.json", "admission": {"request": "REQ-2"}}}
+        self.run_req(req)
+        argv, arg = self.calls[0]
+        self.assertEqual(argv[2], "register")
+        self.assertEqual(arg["card_url"], "https://x.example/card.json")
+
+    def test_neither_is_a_host_package(self):
+        self.assertFalse(ex.is_host_package({"harness_install": {}}))
+        self.assertFalse(ex.is_host_package({"register_remote": {}}))
+
+    def test_the_queue_is_asked_for_harness_acts(self):
+        asked = []
+        def call(path, method="GET", body=None, timeout=30):
+            asked.append(path)
+            return {"requests": []} if path.startswith("/deploy-requests/queue") else {"ok": True}
+        with mock.patch.object(ex, "call", call), mock.patch.object(ex, "host_report", return_value={"host": "t"}), \
+                mock.patch.object(ex, "OUTCOMES", os.path.join(self.dir, "o.json")), mock.patch("builtins.print"):
+            ex.one_round({"last_report": None, "reported_at": 0.0})
+        self.assertTrue(any("harness" in p.split("accepts=")[-1].split(",") for p in asked if "accepts=" in p))
