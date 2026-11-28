@@ -837,7 +837,7 @@ const setupItems = () => ["architecture", "source", "publish", "monitor", "eval"
     ? { stage, name: "Monitor", role, project: null, state: "chosen", holder: { kind: "your_agent", name: "Our watcher", handle: "watcher.you@example.com" }, settings: { every: "5 minutes" }, since: "0.1.0", words: "Unchanged since 0.1.0" }
     : { stage, role, project: null, state: "not_chosen", holder: null, settings: {}, since: null, words: "Nobody chosen" };
 });
-const whenNeeded = () => ["reverse-engineering", "impact", "retract", "reconfigure", "rollback", "decommission"].map((stage) => (stage === "rollback"
+const whenNeeded = () => ["reverse-engineering", "inspection", "impact", "retract", "reconfigure", "rollback", "decommission"].map((stage) => (stage === "rollback"
   ? { stage, name: "Rollback", can_run: true, action: { build: "b1", name: "rollback", label: "Roll back to 0.0.9" } }
   : { stage, can_run: false, why_not: "This service does not run it." }));
 
@@ -906,17 +906,17 @@ test("a product's setup lists every setup stage once, in order, with its own rol
 
 test("a product's when_needed lists every when_needed stage once, in order: why not when it cannot run, its action when it can", () => {
   const bad = whenNeeded();
-  delete bad[1].why_not;
-  bad[2].action = { build: "b1", name: "retract", label: "Retract" };
-  delete bad[4].action;
-  bad[4].why_not = "It can.";
+  delete bad[2].why_not;
+  bad[3].action = { build: "b1", name: "retract", label: "Retract" };
+  delete bad[5].action;
+  bad[5].why_not = "It can.";
   assert.deepEqual(checkProduct({ ...product(), when_needed: bad }, "word-tally"), [
-    "body.when_needed[1]: cannot run, so it says why_not",
-    "body.when_needed[2]: cannot run, so it names no action",
-    "body.when_needed[4]: can run, so it names the action that runs it",
-    "body.when_needed[4]: can run, so it gives no why_not",
+    "body.when_needed[2]: cannot run, so it says why_not",
+    "body.when_needed[3]: cannot run, so it names no action",
+    "body.when_needed[5]: can run, so it names the action that runs it",
+    "body.when_needed[5]: can run, so it gives no why_not",
   ]);
-  assert.deepEqual(checkProduct({ ...product(), when_needed: whenNeeded().reverse() }, "word-tally"), ["body.when_needed: lists decommission, rollback, reconfigure, retract, impact, reverse-engineering, not stages.json's when_needed stages in order (reverse-engineering, impact, retract, reconfigure, rollback, decommission)"]);
+  assert.deepEqual(checkProduct({ ...product(), when_needed: whenNeeded().reverse() }, "word-tally"), ["body.when_needed: lists decommission, rollback, reconfigure, retract, impact, inspection, reverse-engineering, not stages.json's when_needed stages in order (reverse-engineering, inspection, impact, retract, reconfigure, rollback, decommission)"]);
 });
 
 // ---------- features (0.4.3) ----------
@@ -1501,18 +1501,21 @@ test("0.4.11: a product's documents list every stage that makes one, in order, e
 
 test("0.4.11: the check holds a document to its stage's asset and cadence, a made one to a current copy at its stage heading its history, and the list to stages.json", () => {
   const wrong = (f) => { const d = documents(); f(d); return checkDocuments(d, "word-tally"); };
+  // Where Requirements, Architecture and Design and Test sit in the list, by id, since stages.json 1.9.0 puts Inspection before Requirements.
+  const at = (stage) => documents().documents.findIndex((x) => x.stage === stage);
+  const [DR, DA, DT] = [at("requirements"), at("architecture"), at("test")];
   assert.ok(wrong((d) => { d.product = "other"; }).includes('body.product: is "other", not the product asked for (word-tally)'));
   assert.ok(wrong((d) => { d.documents.splice(d.documents.findIndex((x) => x.stage === "test"), 1); }).includes('body.documents: the stage "test" (Test suite) is missing'));
   assert.ok(wrong((d) => { d.documents.push({ stage: "monitor", name: "Watch", cadence: "setup", state: "not_made", current: null, history: [] }); }).includes('body.documents: "monitor" is not a stage that makes a document in stages.json'));
-  assert.ok(wrong((d) => { d.documents.push({ ...d.documents[1] }); }).includes('body.documents: the stage "requirements" is listed more than once'));
+  assert.ok(wrong((d) => { d.documents.push({ ...d.documents[DR] }); }).includes('body.documents: the stage "requirements" is listed more than once'));
   assert.ok(wrong((d) => { d.documents.reverse(); }).includes("body.documents: not in stages.json's order"));
-  assert.ok(wrong((d) => { d.documents[1].name = "Statement"; }).includes('body.documents[1].name: is "Statement", and stages.json names the asset "Spec"'));
-  assert.ok(wrong((d) => { d.documents[2].cadence = "every_build"; }).includes('body.documents[2].cadence: is "every_build", and stages.json says setup'));
-  assert.ok(wrong((d) => { d.documents[2].current = null; }).includes("body.documents[2]: is made, so current says which copy stands"));
-  assert.ok(wrong((d) => { d.documents[2].current.artifact.stage = "test"; }).includes('body.documents[2].current.artifact: is made at "test", not at this document\'s stage'));
-  assert.ok(wrong((d) => { d.documents[1].history.reverse(); }).includes("body.documents[1].history: the newest entry is not the copy that stands"));
-  assert.ok(wrong((d) => { d.documents[2].history = []; }).includes("body.documents[2].history: a made document names the version that made it"));
-  assert.ok(wrong((d) => { Object.assign(d.documents.find((x) => x.stage === "test"), { current: documents().documents[2].current }); }).includes("body.documents[5]: is not_made, so it has no current copy"));
+  assert.ok(wrong((d) => { d.documents[DR].name = "Statement"; }).includes(`body.documents[${DR}].name: is "Statement", and stages.json names the asset "Spec"`));
+  assert.ok(wrong((d) => { d.documents[DA].cadence = "every_build"; }).includes(`body.documents[${DA}].cadence: is "every_build", and stages.json says setup`));
+  assert.ok(wrong((d) => { d.documents[DA].current = null; }).includes(`body.documents[${DA}]: is made, so current says which copy stands`));
+  assert.ok(wrong((d) => { d.documents[DA].current.artifact.stage = "test"; }).includes(`body.documents[${DA}].current.artifact: is made at "test", not at this document's stage`));
+  assert.ok(wrong((d) => { d.documents[DR].history.reverse(); }).includes(`body.documents[${DR}].history: the newest entry is not the copy that stands`));
+  assert.ok(wrong((d) => { d.documents[DA].history = []; }).includes(`body.documents[${DA}].history: a made document names the version that made it`));
+  assert.ok(wrong((d) => { Object.assign(d.documents.find((x) => x.stage === "test"), { current: documents().documents[DA].current }); }).includes(`body.documents[${DT}]: is not_made, so it has no current copy`));
 });
 
 // ---------- 0.4.12: the security statement's parts, and the architecture record ----------

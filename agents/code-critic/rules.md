@@ -2,7 +2,7 @@ These are the standing rules for reviewing somebody's change. The scripts do the
 
 ## What this hands back
 
-Findings, and nothing else. A finding names a place (a file of the package and a line in it), a claim (what is wrong, said so it can be checked) and a consequence (what happens because of it, and to whom). That is the whole of the Review stage's output, and the stage is done when every finding is answered, by a change or a reason (agenticdevelopment.ai, stage 07). So the document is written for a person to answer: one section per finding, an Answer line that starts as open, and a header that says how many are still open.
+Findings, and nothing else. A finding names a place (a file of the package and a line in it), a claim (what is wrong, said so it can be checked) and a consequence (what happens because of it, and to whom). That is the whole of the Review stage's output, and the stage is done when every finding is answered, by a change or a reason (agenticdevelopment.ai, stage 08). So the document is written for a person to answer: one section per finding, an Answer line that starts as open, and a header that says how many are still open.
 
 A review is not a verdict. There is no score, no approval, no "looks good" and no summary of the work's quality. A reviewer who grades the whole hands the person a feeling instead of something to act on, and the person cannot answer a feeling by a change or a reason.
 

@@ -1,12 +1,13 @@
 // stages.json holds the lifecycle's stages as data: the site checks its
 // stages page against it (agenticdevelopment.ai, tools/check-stages.mjs), and
 // the auditor and the console read it. This checks its shape, that the stages are
-// there once each, numbered 0 to 24 in order, and that every stage the
+// there once each, numbered 0 to 26 in order, and that every stage the
 // auditor checks a record for is one of them. From 1.1.0 it also checks the
 // roles that hold the stages and the evidence formats, and from 1.3.0 each
 // stage's cadence. From 1.4.0 it checks Reverse engineering (number 0, before
-// Requirements, so the 24 after it keep their numbers), the as-built record it
-// hands back, the stages that may be given parts of it, and the starting points.
+// Requirements), the as-built record it hands back, the stages that may be
+// given parts of it, and the starting points. From 1.9.0 it checks Inspection
+// and Admission, the one way in for every agent, and the stages numbered again.
 //   node --test standards/test/*.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -21,20 +22,20 @@ const data = json("standards", "stages.json");
 
 const PHASES = ["define", "make", "ship", "prove", "use", "run", "change"];
 // Other agents key on these ids; a change to one is a change to them.
-const IDS = ["reverse-engineering", "requirements", "architecture", "impact", "source", "test", "code", "review", "security", "package", "release", "deploy", "conformance", "acceptance", "docs", "publish", "retract", "monitor", "eval", "incident", "cost", "update", "reconfigure", "rollback", "decommission"];
+const IDS = ["reverse-engineering", "inspection", "requirements", "architecture", "impact", "source", "test", "code", "review", "security", "package", "release", "admission", "deploy","conformance", "acceptance", "docs", "publish", "retract", "monitor", "eval", "incident", "cost", "update", "reconfigure", "rollback", "decommission"];
 const TEXT = ["name", "role", "given", "hands_back", "done_when", "why"];
 
 const nonEmpty = (v) => typeof v === "string" && v.trim().length > 0;
 
-test("the file has a version, the seven phases in order, and 25 stages", () => {
+test("the file has a version, the seven phases in order, and 27 stages", () => {
   assert.match(data.version, /^\d+\.\d+\.\d+$/);
   assert.ok(nonEmpty(data.about));
   assert.deepEqual(data.phases.map((p) => p.id), PHASES);
   for (const p of data.phases) assert.ok(nonEmpty(p.name), `phase ${p.id} has no name`);
-  assert.equal(data.stages.length, 25);
+  assert.equal(data.stages.length, 27);
 });
 
-test("the ids are the 25 named ones, once each, in order, numbered 0 to 24", () => {
+test("the ids are the 27 named ones, once each, in order, numbered 0 to 26", () => {
   const ids = data.stages.map((s) => s.id);
   assert.equal(new Set(ids).size, ids.length, "an id is listed twice");
   assert.deepEqual(ids, IDS);
@@ -66,24 +67,24 @@ test("the phases run in order, each stage inside its own", () => {
   for (const p of PHASES) assert.ok(order.includes(PHASES.indexOf(p)), `phase ${p} has no stage`);
 });
 
-test("a person approves or decides at Requirements, Impact and Acceptance", () => {
+test("a person approves or decides at Requirements, Impact, Admission and Acceptance", () => {
   const gate = Object.fromEntries(data.stages.map((s) => [s.id, s.person_gate]));
-  for (const id of ["requirements", "impact", "acceptance"]) assert.equal(gate[id], true, id);
+  for (const id of ["requirements", "impact", "admission", "acceptance"]) assert.equal(gate[id], true, id);
 });
 
 // The auditor names a stage by the record it checks. Most of its keys are a
 // stage's id or alias; these name the stage that makes the record.
 const RECORD_STAGE = { "build-record": "release", descriptor: "deploy", "deployment-record": "deploy" };
 // Usability is a stage the reference repository adds in Prove (optional);
-// it is not one of the 24, so the auditor's line for it maps to none.
-const OUTSIDE_THE_24 = new Set(["usability"]);
+// it is not one of the lifecycle's stages, so the auditor's line for it maps to none.
+const OUTSIDE_THE_STAGES = new Set(["usability"]);
 
-test("every stage the auditor checks maps to one of the 24, with the same name and asset", () => {
+test("every stage the auditor checks maps to one of the stages, with the same name and asset", () => {
   const holders = json("agents", "agent-auditor", "references", "stage-holders.json").stages;
   const byKey = new Map();
   for (const s of data.stages) for (const k of [s.id, ...s.aliases]) byKey.set(k, s);
   for (const [key, h] of Object.entries(holders)) {
-    if (OUTSIDE_THE_24.has(key)) continue;
+    if (OUTSIDE_THE_STAGES.has(key)) continue;
     const s = RECORD_STAGE[key] ? data.stages.find((x) => x.id === RECORD_STAGE[key]) : byKey.get(key);
     assert.ok(s, `the auditor's stage ${key} is not in stages.json`);
     assert.equal(h.made_at, s.name, `the auditor's ${key} is made at "${h.made_at}"; stages.json calls ${s.id} "${s.name}"`);
@@ -94,7 +95,7 @@ test("every stage the auditor checks maps to one of the 24, with the same name a
   const src = readFileSync(join(REPO, "agents", "agent-auditor", "scripts", "stages.mjs"), "utf8");
   const order = JSON.parse(src.match(/export const STAGE_ORDER = (\[[^\]]*\])/)[1]);
   assert.deepEqual([...order].sort(), Object.keys(holders).sort());
-  const numbers = order.filter((k) => !OUTSIDE_THE_24.has(k)).map((k) => (RECORD_STAGE[k] ? data.stages.find((x) => x.id === RECORD_STAGE[k]) : byKey.get(k)).number);
+  const numbers = order.filter((k) => !OUTSIDE_THE_STAGES.has(k)).map((k) => (RECORD_STAGE[k] ? data.stages.find((x) => x.id === RECORD_STAGE[k]) : byKey.get(k)).number);
   for (let i = 1; i < numbers.length; i++) assert.ok(numbers[i] >= numbers[i - 1], `the auditor checks ${order[i]} before an earlier stage`);
 });
 
@@ -163,9 +164,9 @@ test("the evidence formats are listed once each, with a name and what each is re
 // what runs on it: the routine on every build, the stages set up once per
 // product and carried forward, and the actions run when something happens.
 const CADENCES = ["every_build", "setup", "when_needed"];
-const EVERY_BUILD = ["requirements", "test", "code", "review", "security", "package", "release", "deploy", "conformance", "acceptance", "docs"];
+const EVERY_BUILD = ["requirements", "test", "code", "review", "security", "package", "release", "admission", "deploy", "conformance", "acceptance", "docs"];
 const SETUP = ["architecture", "source", "publish", "monitor", "eval", "incident", "cost", "update"];
-const WHEN_NEEDED = ["reverse-engineering", "impact", "retract", "reconfigure", "rollback", "decommission"];
+const WHEN_NEEDED = ["reverse-engineering", "inspection", "impact","retract", "reconfigure", "rollback", "decommission"];
 
 test("the three cadences are listed once each, in order, with a name and what each means", () => {
   assert.ok(Array.isArray(data.cadences), "the file lists no cadences");
@@ -188,9 +189,8 @@ test("from 1.3.0 the file says what a cadence is", () => {
 });
 
 // Version 1.4.0 adds Reverse engineering, run when needed: when a codebase
-// that already exists is adopted, or when it drifts. It is numbered 0 so that
-// the 24 stages after it, whose numbers the site and the console show, keep
-// them.
+// that already exists is adopted, or when it drifts. It is numbered 0. From
+// 1.9.0 the stages after it are numbered again, with Inspection at 1.
 const byId = (id) => data.stages.find((s) => s.id === id);
 const AS_BUILT_PARTS = ["behaviors", "architecture as built", "interfaces", "dependencies", "existing tests and gaps"];
 
@@ -201,7 +201,8 @@ test("Reverse engineering is stage 0, in Define before Requirements, run when ne
   const s = byId("reverse-engineering");
   assert.deepEqual([s.number, s.phase, s.name, s.cadence], [0, "define", "Reverse engineering", "when_needed"]);
   assert.equal(data.stages[0], s, "it comes first");
-  assert.equal(byId("requirements").number, 1, "Requirements keeps its number");
+  assert.equal(byId("inspection").number, 1, "Inspection is beside it");
+  assert.equal(byId("requirements").number, 2, "Requirements follows the two entry stages");
   assert.deepEqual(s.role_ids, ["reverse-engineer"]);
   assert.equal(s.reference_holder, null, "the stage card names no reference holder yet");
   const role = data.roles.find((r) => r.id === "reverse-engineer");
@@ -273,23 +274,95 @@ test("every starting point names what it brings, the stage it enters at, the sta
     for (const s of p.then) assert.ok(IDS.includes(s), `${p.id}: then names "${s}", which is not a stage`);
     for (let i = 1; i < path.length; i++) assert.ok(num(path[i]) > num(path[i - 1]), `${p.id}: ${path[i]} comes before ${path[i - 1]}`);
   }
-  for (const [id, enters] of Object.entries({ "existing-code": "reverse-engineering", skill: "security", "business-process": "source", "working-code": "security", package: "security" })) {
+  for (const [id, enters] of Object.entries({ "existing-code": "reverse-engineering", "outside-agent": "inspection", skill: "security", "business-process": "source", "working-code": "security", package: "security" })) {
     assert.equal(points.find((p) => p.id === id)?.enters, enters, `${id} enters at ${enters}`);
   }
 });
 
-test("every starting point that gets credentials passes Security review first, and every one ends in a valid package", () => {
+test("every starting point that gets credentials passes Security review first, or Inspection when it is let in as it is, and every one ends in a valid package", () => {
   const num = (id) => byId(id).number;
   for (const p of data.starting_points) {
     // The named stages come first; after the last one the lifecycle runs in
     // its order, so a path that stops before Security review still reaches it.
     const path = [p.enters, ...p.then];
     const last = num(path[path.length - 1]);
-    assert.ok(path.includes("security") || last < num("security"), `${p.id} skips Security review`);
+    assert.ok(path.includes("security") || path.includes("inspection") || last < num("security"), `${p.id} skips Security review`);
   }
   assert.ok(Array.isArray(data.starting_point_rules) && data.starting_point_rules.every(nonEmpty));
   assert.match(data.starting_point_rules.join("\n"), /gets credentials passes Security review first/);
+  assert.match(data.starting_point_rules.join("\n"), /An outside agent let in as it is passes Inspection in its place/);
   assert.match(data.starting_point_rules.join("\n"), /ends in a valid package/);
+});
+
+// Version 1.9.0: one way in for every agent. Inspection reads an outside
+// agent without running it; Admission, between Release and Deploy, checks and
+// records, and Deploy carries out what it records.
+test("from 1.9.0 every starting point passes Admission before Deploy", () => {
+  const num = (id) => byId(id).number;
+  for (const p of data.starting_points) {
+    const path = [p.enters, ...p.then];
+    const last = num(path[path.length - 1]);
+    assert.ok(path.includes("admission") || last < num("admission"), `${p.id} skips Admission`);
+  }
+  assert.match(data.starting_point_rules.join("\n"), /Every starting point passes Admission before Deploy/);
+  const outside = data.starting_points.find((p) => p.id === "outside-agent");
+  assert.deepEqual([outside.enters, outside.then], ["inspection", ["admission", "deploy"]]);
+  assert.deepEqual(data.starting_points.find((p) => p.id === "package").then, ["release", "admission", "deploy"]);
+});
+
+test("from 1.9.0 Inspection is stage 1, beside Reverse engineering, run when needed, held by the inspector, and it runs nothing and gives no verdict", () => {
+  const [major, minor] = data.version.split(".").map(Number);
+  assert.ok(major > 1 || (major === 1 && minor >= 9), `version ${data.version} carries Inspection, so it is 1.9.0 or later`);
+  const s = byId("inspection");
+  assert.deepEqual([s.number, s.phase, s.name, s.cadence, s.person_gate], [1, "define", "Inspection", "when_needed", false]);
+  assert.deepEqual(s.role_ids, ["inspector"]);
+  assert.deepEqual(s.assets, ["Inspection report"]);
+  assert.match(s.given, /code at a named commit, and its agent card if it has one/);
+  assert.match(s.hands_back, /with no verdict/);
+  const parts = s.hands_back.split("\n").filter((l) => l.startsWith("- ")).map((l) => l.slice(2).split(":")[0]);
+  assert.deepEqual(parts, ["what it does", "systems", "risks", "tests", "portability"]);
+  assert.match(s.hands_back, /Required, Optional, or any one of these, with what the company must supply/);
+  assert.match(s.done_when, /every system the code reads is listed with what it needs, every risk names its place in the code, and nothing was run/);
+  assert.match(s.why, /skips it, because Review and Security review already say the same/);
+  const role = data.roles.find((r) => r.id === "inspector");
+  assert.deepEqual([role.name, role.stages, role.reference_agent], ["Inspector", ["inspection"], null]);
+});
+
+test("from 1.9.0 Admission is between Release and Deploy, a person decides at it, and it checks and records but does not deploy", () => {
+  const s = byId("admission");
+  assert.deepEqual([s.phase, s.name, s.cadence, s.person_gate], ["ship", "Admission", "every_build", true]);
+  assert.equal(s.number, byId("release").number + 1);
+  assert.equal(byId("deploy").number, s.number + 1);
+  assert.deepEqual(s.role_ids, ["admission-checker"]);
+  assert.deepEqual(s.assets, ["Admission record"]);
+  assert.match(s.given, /the inspection report, or for an agent built in this lifecycle its review findings and security statement/);
+  assert.match(s.given, /the company's admission rules; and the agent owner's decision/);
+  const kinds = s.hands_back.split("\n").filter((l) => l.startsWith("- ")).map((l) => l.slice(2).split(":")[0]);
+  assert.deepEqual(kinds, ["for a trial", "to go live"]);
+  assert.match(s.hands_back, /stays out at that version/);
+  assert.match(s.done_when, /every admission rule is marked passed or failed, with the line of the report behind it/);
+  assert.match(s.done_when, /recorded with who and when/);
+  assert.match(s.why, /admitted twice, first for a trial and then to go live/);
+  assert.match(s.why, /Deploy carries out the result/);
+  const role = data.roles.find((r) => r.id === "admission-checker");
+  assert.deepEqual([role.name, role.stages, role.reference_agent], ["Admission checker", ["admission"], null]);
+  assert.ok(!data.roles.find((r) => r.id === "deployment-manager").stages.includes("admission"), "the deployment manager does not hold Admission");
+});
+
+test("from 1.9.0 Deploy carries out the admission record, in four kinds of place; Eval may grade a trial; Update follows a new Admission; Decommission waits on the owner", () => {
+  const deploy = byId("deploy");
+  assert.match(deploy.given, /the signed admission record/);
+  const where = deploy.given.split("\n").filter((l) => l.startsWith("- ")).map((l) => l.slice(2));
+  assert.equal(where.length, 4);
+  assert.match(where[0], /^a test environment, for a trial$/);
+  assert.match(where[1], /harness the company runs in its own environment, with the AgentMesh Adapter beside it/);
+  assert.match(where[2], /^the platform$/);
+  assert.match(where[3], /registration of its A2A agent card, where nothing is installed/);
+  assert.match(deploy.done_when, /it went only where the admission record lets it/);
+  assert.match(byId("eval").why, /grade a trial deployment, in a test environment beside the agent in use, before the live Admission/);
+  assert.match(byId("update").given, /passes Admission again first, and Inspection too when it comes from outside/);
+  assert.match(byId("decommission").given, /^the owner's yes/);
+  assert.match(byId("decommission").given, /an incident, or a retirement in an approved plan/);
 });
 
 test("from 1.4.0 the file says what Reverse engineering and a starting point are", () => {

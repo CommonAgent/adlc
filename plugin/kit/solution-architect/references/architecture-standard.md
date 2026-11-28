@@ -1,7 +1,7 @@
 ---
 schema: https://schemas.agentmesh.ai/architecture-standard/v1
 name: Architecture standard
-version: 2.0.0
+version: 2.0.1
 owner: agentmesh.ai
 layer: publisher
 approved_by: null
@@ -11,7 +11,7 @@ approved_at: null
 # The architecture standard
 
 This is the standard the Architecture stage holds an agent to, the first part
-of stage 02 of the Agent Development Lifecycle
+of stage 03 of the Agent Development Lifecycle
 (https://agenticdevelopment.ai/stages.html), held by the solution architect
 role (https://agentroles.ai/solution-architect.html). The solution architect
 applies it to write the architecture record. The Design stage, held by the

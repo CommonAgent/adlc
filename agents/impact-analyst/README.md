@@ -1,7 +1,7 @@
 # Impact analyst
 
 This agent holds the [impact analyst](https://agentroles.ai/impact-analyst.html)
-role for the Impact stage (03) of the
+role for the Impact stage (04) of the
 [Agent Development Lifecycle](https://agenticdevelopment.ai/stages.html).
 
 A change that is safe for its owner can break everyone who depends on it. Given

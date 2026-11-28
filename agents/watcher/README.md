@@ -3,7 +3,7 @@
 This agent holds the [watcher](https://agentroles.ai/watcher.html) role for
 two stages of the
 [Agent Development Lifecycle](https://agenticdevelopment.ai/stages.html):
-Monitor (17) and Cost (20). It holds the notice phase of the
+Monitor (19) and Cost (22). It holds the notice phase of the
 [Record an incident process](https://agentprocesses.ai/record-an-incident.html), and hands what it
 notices to the [incident recorder](../incident-recorder).
 

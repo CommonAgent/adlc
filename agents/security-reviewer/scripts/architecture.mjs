@@ -2,7 +2,7 @@
 // limit, wherever it was said. A step with no judgment in it.
 //
 // The architecture record is the solution architect's (Architecture and
-// Design, stage 02): the systems the agent reaches in plain words, the
+// Design, stage 03): the systems the agent reaches in plain words, the
 // product bound to each in each environment, the dependencies, the agent's
 // kind, the limits on cost, speed, data and trust, each decision with its
 // reason, and the egress beyond the derived set. It is Markdown, written for a
