@@ -264,7 +264,7 @@ point is that ours agrees and is offered rather than requested.
 
 Copy each file to its `/opt/fleet/deploymgr-*` name (`steps.py`,
 `install.py`, `translate.py`, `image.py`, `record.py`, `cloud.py`,
-`sign.mjs`), the
+`sign.mjs`, and `harness-install.mjs` as `deploymgr-harness.mjs`), the
 pinned schema to `/opt/fleet/deploymgr-plugin.schema.json`, and, for the
 image half, `../image/emit-image.mjs` to
 `/opt/fleet/deploymgr-emit-image.mjs` with its `bases/catalogue.json`

@@ -56,6 +56,24 @@ its name.
   `kind: "process"`. The brain hands it the message first, as the ops node's
   user (`host/deploymgr-process-as-node.sh.tmpl`, one sudoers rule), and no
   model is woken for it.
+- `harness-install.mjs` (installed as `/opt/fleet/deploymgr-harness.mjs`):
+  two of the deployer interface's v4 exchanges, for an agent admitted to go
+  live. `ticket` answers a deploy into a harness the organization runs in its
+  own environment, with the AgentMesh Adapter beside it: it installs nothing
+  from here, and gives the install ticket, the exact steps to run there (for
+  Claude Code, the plugin from its marketplace entry at the commit Inspect
+  read; for opencode, a skills repository's skills). `register` registers a
+  remote agent's A2A card through the platform's A2A attachments and installs
+  nothing. Each goes only where a signed admission record (ops.agent-admission
+  1.1.0) lets the agent go: let in, to go live, by that way in, for this agent
+  at this version, signed by an admission checker key the host pins
+  (`DM_ADMISSION_KEYS`) or the control plane pins on the request. A ticket
+  goes only into a harness Inspect reads as a native fit (Kept or Partly);
+  nothing is translated or ported. The ticket carries no secret: the adapter's
+  agent key and address are left as `{{agent_key}}` and `{{adapter}}` for the
+  platform to fill in. Each act ends in a signed record, refusals too; the
+  executor takes requests carrying `harness_install` or `register_remote`
+  when it asks the queue for `harness`.
 - `host/`: the agent's descriptor and listing, its brain, and the placement
   templates for a platform project and a tenant project.
 
