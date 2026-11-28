@@ -193,6 +193,27 @@ export function workUserOf(u) {
   return { name: typeof u.name === "string" && /^[a-z_][a-z0-9_.-]{0,31}$/i.test(u.name) ? u.name : AGENT_USER.name, uid: u.uid, gid: u.gid };
 }
 
+/**
+ * Where the agent's draft Descriptor is: tenant.json's `descriptor` (or the
+ * usual names) in the agent's folder. On the adapter layer (an outside
+ * agent tried with the adapter on its own image: tenant.json names the
+ * layer's adapter) that folder is AGENT_DIR, where the layer copies the
+ * platform's files, whatever the image says AGENT_PACKAGE is: a harness base
+ * sets AGENT_PACKAGE to the plugin's own absolute path (/opt/agent/plugin),
+ * which joined under AGENT_HOME named no folder at all, so a plugin tried
+ * under a harness served the adapter's minimal Descriptor instead of the one
+ * its install filed. A person's package is AGENT_PACKAGE under AGENT_HOME;
+ * an absolute AGENT_PACKAGE is taken as it is.
+ */
+export function draftPathOf(tenant, env = process.env, exists = existsSync) {
+  const layer = !!(tenant?.adapter?.bin || tenant?.adapter?.modules);
+  const pkg = String(env?.AGENT_PACKAGE ?? "");
+  const dir = layer ? (absPath(env?.AGENT_DIR) ?? "/opt/agent")
+    : pkg.startsWith("/") ? pkg : join(env?.AGENT_HOME ?? "/home/agent", pkg);
+  if (tenant?.descriptor) return join(dir, tenant.descriptor);
+  return ["agent-descriptor.json", "descriptor.json"].map((n) => join(dir, n)).find((p) => exists(p)) ?? join(dir, "descriptor.json");
+}
+
 /** Where the mesh adapter is: its command and its node_modules folder (whose
  *  nkeys.js reads the agent's key). A person's package has it on the path
  *  from the tenant base; the adapter layer on an outside agent's image puts
@@ -903,9 +924,7 @@ async function main() {
   mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
   writeFileSync(join(STATE_DIR, "identity.json"), JSON.stringify({ public_key: key, seed: bundle.seed, created_at: new Date().toISOString() }), { mode: 0o600 });
   writeFileSync(join(STATE_DIR, "mesh.creds"), bundle.creds, { mode: 0o600 });
-  const pkgDir = join(process.env.AGENT_HOME ?? "/home/agent", process.env.AGENT_PACKAGE ?? "");
-  const draftPath = tenant.descriptor ? join(pkgDir, tenant.descriptor)
-    : (["agent-descriptor.json", "descriptor.json"].map((n) => join(pkgDir, n)).find((p) => existsSync(p)) ?? join(pkgDir, "descriptor.json"));
+  const draftPath = draftPathOf(tenant, process.env);
   if (existsSync(draftPath)) {
     const bound = bindDescriptor(JSON.parse(readFileSync(draftPath, "utf8")),
       { key, handle, version: process.env.AGENT_PACKAGE_VERSION },
