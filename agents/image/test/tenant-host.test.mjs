@@ -13,7 +13,7 @@ import {
   MODEL_URL, PLACEHOLDER_KEY, actsForRecord, bindDescriptor, bindingRecord, gatewayKey, canonical, directoryVar, doorAnswer, handBackToAdapter, localExecution, meshUrlOf,
   modelDoor, readBundle, readTenantFile, relayRequestOf, rosterRow, workEnv,
   activityOf, busyOf, runSession, sessionEnd, wakeCaller, wakeServer, wakeWindows,
-  ADAPTER_BIN, ADAPTER_MODULES, adapterPlaces, credentialText, relayUpdates, resolveWorkUser, settleImage, usersToAdd, workUserOf,
+  ADAPTER_BIN, ADAPTER_MODULES, adapterPlaces, credentialText, draftPathOf, relayUpdates, resolveWorkUser, settleImage, usersToAdd, workUserOf,
 } from "../tenant-host.mjs";
 import { appendFileSync } from "node:fs";
 // The fleet supervisor is the host's own program, not one of these tools: on
@@ -559,4 +559,21 @@ test("the tenant host asks the door, once, about a host connected to the try and
   const p = "http://try:" + "a".repeat(32) + "@egress.dev.agentmesh.ai:3129";
   assert.equal(readTryConnect(JSON.stringify({ proxy: p, env: { K_EY: "v" }, check: "api.smith.langchain.com" })).check, "api.smith.langchain.com");
   assert.equal(readTryConnect(JSON.stringify({ proxy: p, env: {}, check: "not a host" })).check, undefined);
+});
+
+test("the draft Descriptor is read where the platform put it: the layer's AGENT_DIR, even under a harness that sets AGENT_PACKAGE to the plugin's absolute path", () => {
+  const layer = readTenantFile(JSON.stringify({ descriptor: "agent-descriptor.json", adapter: { bin: "/opt/mesh/bin/agentmesh", modules: "/opt/mesh/lib/node_modules/mesh-adapter/node_modules/" } }));
+  // A plugin tried under the Claude Agent SDK or opencode: the harness base sets AGENT_PACKAGE=/opt/agent/plugin.
+  assert.equal(draftPathOf(layer, { AGENT_DIR: "/opt/agent", AGENT_HOME: "/opt/agent", AGENT_PACKAGE: "/opt/agent/plugin" }), join("/", "opt", "agent", "agent-descriptor.json"));
+  // An outside agent's own image, no AGENT_PACKAGE: the same place.
+  assert.equal(draftPathOf(layer, { AGENT_DIR: "/opt/agent", AGENT_HOME: "/opt/agent" }), join("/", "opt", "agent", "agent-descriptor.json"));
+  // A person's own package: its folder under AGENT_HOME, as before.
+  const pkg = readTenantFile(JSON.stringify({ descriptor: "agent-descriptor.json" }));
+  assert.equal(draftPathOf(pkg, { AGENT_HOME: "/home/agent", AGENT_PACKAGE: "quiz-maker" }), join("/", "home", "agent", "quiz-maker", "agent-descriptor.json"));
+  // An absolute AGENT_PACKAGE is taken as it is, never joined under AGENT_HOME.
+  assert.equal(draftPathOf(pkg, { AGENT_HOME: "/home/agent", AGENT_PACKAGE: "/srv/pkg" }), join("/", "srv", "pkg", "agent-descriptor.json"));
+  // No name in tenant.json: the usual names, the first that is there.
+  const bare = readTenantFile("{}");
+  assert.equal(draftPathOf(bare, { AGENT_HOME: "/home/agent", AGENT_PACKAGE: "p" }, (p) => p.endsWith("agent-descriptor.json")), join("/", "home", "agent", "p", "agent-descriptor.json"));
+  assert.equal(draftPathOf(bare, { AGENT_HOME: "/home/agent", AGENT_PACKAGE: "p" }, () => false), join("/", "home", "agent", "p", "descriptor.json"));
 });
