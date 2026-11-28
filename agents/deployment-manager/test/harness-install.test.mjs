@@ -118,6 +118,18 @@ test("an admission lets the agent in only to go live, by this way in, for this a
   assert.match(admissionRefusal(tampered, want), /not signed/);
 });
 
+test("the platform's form, the record under admission with its rules check, signed over the two together, is read the same", () => {
+  const rec = { ...admission() };
+  delete rec.signatures;
+  const checks = [{ rule: "no-secrets", result: "passed" }];
+  const T = "agentmesh.agent-admission.v1";
+  const parts = { admission: rec, checks, signatures: [{ tag: T, by: CHECKER.key, sig: CHECKER.sign(`${T}\n${canonical({ admission: rec, checks })}`), alg: "ed25519" }] };
+  const want = { way: "adapter", agent: AGENT, keys: [CHECKER.key] };
+  assert.equal(admissionRefusal(parts, want), null);
+  assert.match(admissionRefusal({ ...parts, checks: [{ rule: "no-secrets", result: "failed" }] }, want), /not signed/);
+  assert.match(admissionRefusal({ ...parts, admission: { ...rec, admitted_for: "trial" } }, want), /for a trial/);
+});
+
 test("a harness fits only where Inspect reads the plugin, or a skills repository's skills, as kept or partly", () => {
   assert.equal(fitRefusal(READING, "plugin", "claude-code"), null);
   assert.equal(fitRefusal({ ...READING, lines: [{ capability: "plugins", state: "partly" }] }, "plugin", "claude-code"), null);

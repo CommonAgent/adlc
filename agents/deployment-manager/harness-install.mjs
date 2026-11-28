@@ -135,8 +135,23 @@ function sameVersion(recorded, agent) {
  * uses: the entry's tag, one newline, then the canonical JSON of the record
  * without `signatures`, signed by a key this environment pins.
  */
-export function admissionRefusal(record, { way, agent, keys }) {
-  if (!record || typeof record !== "object" || Array.isArray(record)) return "There is no admission record for this agent, so it goes nowhere.";
+/** The published record inside what was given, in either form. */
+export function admissionOf(given) {
+  if (!given || typeof given !== "object") return null;
+  return given.admission && typeof given.admission === "object" && !Array.isArray(given.admission) ? given.admission : given;
+}
+
+export function admissionRefusal(given, { way, agent, keys }) {
+  if (!given || typeof given !== "object" || Array.isArray(given)) return "There is no admission record for this agent, so it goes nowhere.";
+  // As the platform files it (AgentMesh admission.ts): the published record
+  // under `admission`, the rules check under `checks`, and signatures over
+  // the two together. Otherwise the record itself, signed without them.
+  const parts = given.admission && typeof given.admission === "object" && !Array.isArray(given.admission);
+  const record = parts ? given.admission : given;
+  let body;
+  if (parts) body = { admission: given.admission, checks: Array.isArray(given.checks) ? given.checks : [] };
+  else { body = { ...given }; delete body.signatures; }
+  const sigs = Array.isArray(given.signatures) ? given.signatures : [];
   const who = record.request ? `Admission ${record.request}` : "The admission record";
   if (record.decision !== "let_in") return `${who} did not let the agent in (${record.decision ?? "no decision"}).`;
   if (record.admitted_for !== "live") return `${who} is for ${record.admitted_for === "trial" ? "a trial" : record.admitted_for ?? "nothing named"}, not to go live.`;
@@ -144,9 +159,6 @@ export function admissionRefusal(record, { way, agent, keys }) {
   if (!sameAgent(record.agent, agent)) return `${who} is for ${record.agent ?? "no agent"}, not ${agent.repository ?? agent.name ?? "this agent"}.`;
   if (!sameVersion(record.agent_version, agent)) return `${who} covers version ${record.agent_version ?? "none"}, not ${agent.commit ?? agent.version ?? "this one"}.`;
   if (!keys.length) return "This environment pins no admission checker key, so no admission record can be accepted.";
-  const sigs = Array.isArray(record.signatures) ? record.signatures : [];
-  const body = { ...record };
-  delete body.signatures;
   const signed = sigs.some((s) => s && typeof s === "object" && keys.includes(s.by) && typeof s.tag === "string" && s.tag
     && signatureVerifies(s.by, `${s.tag}\n${canonical(body)}`, s.sig));
   if (!signed) return `${who} is not signed by an admission checker this environment pins.`;
@@ -313,7 +325,7 @@ export async function harnessTicket(a, deps) {
     if (!recipe) stop("harness", `AgentMesh has no install steps for ${a.reading?.name ?? harness} yet, so it does not install there. It installs into ${Object.values(RECIPES).map((r) => r.name).join(" and ")}.`);
     if (!recipe.kinds.includes(agent.kind)) stop("harness", `AgentMesh installs ${agent.kind === "plugin" ? "a plugin" : "skills"} into ${recipe.name} only as ${recipe.kinds.join(" or ")}, so this one does not go there.`);
     const [owner, repo] = agent.repository.replace(/^github\.com\//, "").split("/");
-    const base = { harness, admission: a.admission.request, handle: a.handle ?? null, repository: agent.repository, commit: agent.commit };
+    const base = { harness, admission: admissionOf(a.admission).request, handle: a.handle ?? null, repository: agent.repository, commit: agent.commit };
     let ticket;
     if (harness === "claude-code") {
       const got = await fetchText(deps, `https://raw.githubusercontent.com/${owner}/${repo}/${agent.commit}/.claude-plugin/marketplace.json`).catch((e) => ({ ok: false, status: e.message }));
@@ -331,7 +343,7 @@ export async function harnessTicket(a, deps) {
     const signer = deps.signer();
     const record = signRecord({
       record: "v1", role: "deployment-manager", act: "ticket", instructed_by: a.instructed_by ?? "the owner",
-      admission: { request: a.admission.request, admitted_for: "live", way_in: WAY_FOR.ticket },
+      admission: { request: admissionOf(a.admission).request, admitted_for: "live", way_in: WAY_FOR.ticket },
       package: { name: agent.name ?? `${owner}/${repo}`, repository: agent.repository, commit: agent.commit, ...(agent.version ? { version: agent.version } : {}) },
       target: { kind: "harness", harness, where: "the organization's own environment", beside: "the AgentMesh Adapter" },
       ticket_sha256: sha256(canonical(ticket)),
@@ -343,7 +355,7 @@ export async function harnessTicket(a, deps) {
       produced_at: deps.now(), signatures: [],
     }, TAG, signer.sign, signer.by);
     deps.saveRecord?.(`ticket-${String(a.request_id).slice(3, 15).toLowerCase()}`, "ticket", record);
-    return { ok: true, act: "ticket", harness, admission: a.admission.request, ticket, record };
+    return { ok: true, act: "ticket", harness, admission: admissionOf(a.admission).request, ticket, record };
   } catch (e) {
     if (e instanceof Stop) return refusal("ticket", e.step, e.message, a, deps);
     return refusal("ticket", "unexpected", String(e?.message ?? e).slice(0, 400), a, deps);
@@ -390,7 +402,7 @@ export async function registerRemote(a, deps) {
     const signer = deps.signer();
     const record = signRecord({
       record: "v1", role: "deployment-manager", act: "register", instructed_by: a.instructed_by ?? "the owner",
-      admission: { request: a.admission.request, admitted_for: "live", way_in: WAY_FOR.register },
+      admission: { request: admissionOf(a.admission).request, admitted_for: "live", way_in: WAY_FOR.register },
       card: { url: cardUrl, sha256: cardSha, name: card.name },
       target: { kind: "a2a-registration", where: "AgentMesh's A2A attachments" },
       registration: { attachment: String(body.attachment ?? ""), ...(body.agent_key ? { agent_key: String(body.agent_key) } : {}) },
@@ -399,7 +411,7 @@ export async function registerRemote(a, deps) {
       produced_at: deps.now(), signatures: [],
     }, TAG, signer.sign, signer.by);
     deps.saveRecord?.(`register-${String(a.request_id).slice(3, 15).toLowerCase()}`, "register", record);
-    return { ok: true, act: "register", admission: a.admission.request, card: { url: cardUrl, sha256: cardSha, name: card.name }, attachment: String(body.attachment ?? ""), ...(body.agent_key ? { agent_key: String(body.agent_key) } : {}), record };
+    return { ok: true, act: "register", admission: admissionOf(a.admission).request, card: { url: cardUrl, sha256: cardSha, name: card.name }, attachment: String(body.attachment ?? ""), ...(body.agent_key ? { agent_key: String(body.agent_key) } : {}), record };
   } catch (e) {
     if (e instanceof Stop) return refusal("register", e.step, e.message, a, deps);
     return refusal("register", "unexpected", String(e?.message ?? e).slice(0, 400), a, deps);
