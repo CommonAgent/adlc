@@ -5,7 +5,7 @@
 // findings there are and how many are still open; then one section per
 // finding, each with its place, rule, claim, consequence and an Answer line
 // that starts as open. The stage is done when every finding is answered, by
-// a change or a reason (agenticdevelopment.ai, stage 07), so the document is
+// a change or a reason (agenticdevelopment.ai, stage 08), so the document is
 // also the form the answers are written on: a person writes a reason after
 // Answer, or changes the code, and sends the document back with the package.
 // The next review reads it and says, finding by finding, which were answered

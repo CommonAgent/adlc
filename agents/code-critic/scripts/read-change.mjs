@@ -2,7 +2,7 @@
 // what each file is, and judge none of it.
 //
 // What a review is given is the programs, the tests and the Code stage's
-// account (agenticdevelopment.ai, stage 07), and the role adds that a
+// account (agenticdevelopment.ai, stage 08), and the role adds that a
 // package's declarations are part of the change (agentroles.ai, code critic).
 // They arrive one of two ways. As an archive of the package folder (a tar,
 // gzipped or not), which keeps every path, so a finding can name

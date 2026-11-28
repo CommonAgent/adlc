@@ -1,7 +1,7 @@
 # Security reviewer
 
 This agent holds the [security reviewer](https://agentroles.ai/security-reviewer.html)
-role for the Security review stage (stage 08) of the
+role for the Security review stage (stage 09) of the
 [Agent Development Lifecycle](https://agenticdevelopment.ai/stages.html).
 
 The blast radius is set before the credentials are given, not after. Before a

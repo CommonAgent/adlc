@@ -1,6 +1,6 @@
 # What a security review holds
 
-A security review is the statement the Security review stage (stage 08 of the
+A security review is the statement the Security review stage (stage 09 of the
 [Agent Development Lifecycle](https://agenticdevelopment.ai/stages.html)) hands
 back: what the agent may reach, what it may spend, what it must never do, and
 the reason for each. It is done when every permission asked for has a recorded

@@ -4,6 +4,8 @@ Changes to the standards in this folder, newest first.
 
 ## architecture-standard.md
 
+- **2.0.1**: the opening names Architecture and Design as stage 03, its number
+  since stages.json 1.9.0. Nothing else changes.
 - **2.0.0**: the record describes the software architecture, not only the
   systems and their bindings. It gains four views: the components, each with
   what it is responsible for (section 12: the carrier from the kind, a skill
@@ -81,6 +83,57 @@ Changes to the standards in this folder, newest first.
 
 ## stages.json
 
+- **1.9.0**: one way in for every agent. An agent built outside the
+  lifecycle and one built in it pass the same gate. Two stages are added, and
+  the stages are numbered again, 0 to 26, in place of a number such as "10a":
+  - **Inspection** (1), in Define beside Reverse engineering, held by the
+    new inspector role, run when needed. Reverse engineering reads code so a
+    team can write specs and take the code into the lifecycle; Inspection
+    reads an outside agent without running it, so someone can decide whether
+    to let it in as it is. Given the agent's code at a named commit, and its
+    agent card if it has one, it hands back the inspection report: what the
+    agent does, the systems it uses (each Required, Optional, or any one of
+    these, with what the company must supply), its risks, its tests and its
+    portability, with no verdict. It is done when every system the code reads
+    is listed with what it needs, every risk names its place in the code, and
+    nothing was run. An agent built in the lifecycle skips it, because Review
+    and Security review already say the same.
+  - **Admission** (12), in Ship between Release and Deploy, held by the new
+    admission checker role, on every build, with a person deciding. Given the
+    inspection report (or, for an agent built in the lifecycle, its review
+    findings and security statement), the company's admission rules and the
+    agent owner's decision, it hands back a signed admission record: for a
+    trial (a test environment only, outputs held aside, limited outside
+    access), or to go live (let in with its owner, its way in and the rules it
+    runs under, or turned away with the reasons, and then it stays out at that
+    version). It is done when every rule is marked passed or failed with the
+    line of the report behind it, and the owner's yes or no is recorded with
+    who and when. An outside agent is admitted twice, for a trial and then to
+    go live; an agent built in the lifecycle may skip the trial. The admission
+    checker checks and records and does not deploy, as the conformance checker
+    is separate from the deployment manager.
+  - **Deploy** (13) is given the signed admission record, and where it goes is
+    one of: a test environment, for a trial; a harness the company runs in its
+    own environment, with the AgentMesh Adapter beside it; the platform; or,
+    for a remote or SaaS agent, the registration of its A2A agent card, where
+    nothing is installed. It is done only when the agent went where the
+    admission record lets it.
+  - **Eval** (20) is unchanged except one sentence: it can grade a trial
+    deployment, beside the agent in use, before the live Admission.
+  - **Update** (23) is given the new version's admission record: a new
+    version passes Admission again first, and Inspection too when it comes
+    from outside.
+  - **Decommission** (26) is given the owner's yes, which may follow an
+    incident or a retirement in an approved plan.
+  - The roles `inspector` and `admission-checker` are added, each with no
+    reference agent yet. A starting point `outside-agent` enters at Inspection
+    and goes on to Admission and Deploy; the starting point `package` now
+    names Admission between Release and Deploy. The starting point rules say
+    an outside agent let in as it is passes Inspection in place of Security
+    review, and that every starting point passes Admission before Deploy.
+  - The stage numbers the repository's agents cite are updated where they
+    are written in their current text; their build records keep the numbers
+    of their day.
 - **1.8.0**: the writing stages in two phases, as the ADLC One-Builder Plan
   says: the spec (Requirements), which the person approves before anything is
   built on it, and the build (Architecture and Design, Test and Code), whose
