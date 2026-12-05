@@ -66,7 +66,7 @@ its name.
   remote agent's A2A card through the platform's A2A attachments and installs
   nothing. Each goes only where a signed admission record (ops.agent-admission
   1.1.0) lets the agent go: let in, to go live, by that way in, for this agent
-  at this version, signed by an admission checker key the host pins
+  at this version, signed by an admission controller key the host pins
   (`DM_ADMISSION_KEYS`) or the control plane pins on the request. A ticket
   goes only into a harness Inspect reads as a native fit (Kept or Partly);
   nothing is translated or ported. The ticket carries no secret: the adapter's
