@@ -345,7 +345,7 @@ test("from 1.9.0 Admission is between Release and Deploy, a person decides at it
   assert.match(s.why, /admitted twice, first for a trial and then to go live/);
   assert.match(s.why, /Deploy carries out the result/);
   const role = data.roles.find((r) => r.id === "admission-checker");
-  assert.deepEqual([role.name, role.stages, role.reference_agent], ["Admission checker", ["admission"], null]);
+  assert.deepEqual([role.name, role.stages, role.reference_agent], ["Admission controller", ["admission"], null]);
   assert.ok(!data.roles.find((r) => r.id === "deployment-manager").stages.includes("admission"), "the deployment manager does not hold Admission");
 });
 

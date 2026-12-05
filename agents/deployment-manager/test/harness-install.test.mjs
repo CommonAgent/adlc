@@ -1,7 +1,7 @@
 // The deployer interface's v4 ticket and register exchanges
 // (harness-install.mjs). What is pinned: nothing goes anywhere without a
 // signed admission record that lets this agent, at this version, in to go
-// live by this exchange's way in, signed by a pinned admission checker key;
+// live by this exchange's way in, signed by a pinned admission controller key;
 // a ticket goes only into a harness Inspect reads as a native fit (Kept or
 // Partly), and only where this file has install steps; the ticket carries no
 // secret and names the exact commit; a registration installs nothing and is
@@ -96,7 +96,7 @@ test("a user nkey reads back to its Ed25519 key, and a signature verifies only u
   assert.equal(signatureVerifies(CHECKER.key, "hello!", sig), false);
 });
 
-test("the host's admission checker keys stand over the control plane's", () => {
+test("the host's admission controller keys stand over the control plane's", () => {
   assert.deepEqual(admissionKeys({ DM_ADMISSION_KEYS: `${OTHER.key}, junk` }, [CHECKER.key]), [OTHER.key]);
   assert.deepEqual(admissionKeys({}, [CHECKER.key, "nope"]), [CHECKER.key]);
   assert.deepEqual(admissionKeys({}, undefined), []);
@@ -112,8 +112,8 @@ test("an admission lets the agent in only to go live, by this way in, for this a
   assert.match(admissionRefusal(admission({ way_in: "a2a_attachment" }), want), /way in a2a_attachment, not adapter/);
   assert.match(admissionRefusal(admission({ agent: "github.com/someone/else" }), want), /is for github.com\/someone\/else/);
   assert.match(admissionRefusal(admission({ agent_version: "0000000" }), want), /covers version 0000000/);
-  assert.match(admissionRefusal(admission({}, OTHER), want), /not signed by an admission checker/);
-  assert.match(admissionRefusal(admission(), { ...want, keys: [] }), /pins no admission checker key/);
+  assert.match(admissionRefusal(admission({}, OTHER), want), /not signed by an admission controller/);
+  assert.match(admissionRefusal(admission(), { ...want, keys: [] }), /pins no admission controller key/);
   const tampered = { ...admission(), way_in: "adapter", rules: ["reaches everything"] };
   assert.match(admissionRefusal(tampered, want), /not signed/);
 });

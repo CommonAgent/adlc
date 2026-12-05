@@ -16,7 +16,7 @@
 // (ops.agent-admission 1.1.0, agentcatalog.com): decision let_in,
 // admitted_for live, and the way in this exchange carries out (`adapter` for
 // a ticket, `a2a_attachment` for a registration), for this agent at this
-// version, signed by an admission checker key this environment pins. Without
+// version, signed by an admission controller key this environment pins. Without
 // one it refuses, and the refusal is signed like any other act.
 //
 // A ticket goes only into a harness the agent already supports, as Inspect's
@@ -94,7 +94,7 @@ export function signatureVerifies(key, message, sig) {
   }
 }
 
-/** The admission checker keys this environment pins: the host's own setting
+/** The admission controller keys this environment pins: the host's own setting
  *  (DM_ADMISSION_KEYS, comma separated) where it names any, else the keys the
  *  control plane pinned on the request. Only user nkeys count. */
 export function admissionKeys(env, pinned) {
@@ -158,10 +158,10 @@ export function admissionRefusal(given, { way, agent, keys }) {
   if (record.way_in !== way) return `${who} names the way in ${record.way_in ?? "none"}, not ${way}.`;
   if (!sameAgent(record.agent, agent)) return `${who} is for ${record.agent ?? "no agent"}, not ${agent.repository ?? agent.name ?? "this agent"}.`;
   if (!sameVersion(record.agent_version, agent)) return `${who} covers version ${record.agent_version ?? "none"}, not ${agent.commit ?? agent.version ?? "this one"}.`;
-  if (!keys.length) return "This environment pins no admission checker key, so no admission record can be accepted.";
+  if (!keys.length) return "This environment pins no admission controller key, so no admission record can be accepted.";
   const signed = sigs.some((s) => s && typeof s === "object" && keys.includes(s.by) && typeof s.tag === "string" && s.tag
     && signatureVerifies(s.by, `${s.tag}\n${canonical(body)}`, s.sig));
-  if (!signed) return `${who} is not signed by an admission checker this environment pins.`;
+  if (!signed) return `${who} is not signed by an admission controller this environment pins.`;
   return null;
 }
 
