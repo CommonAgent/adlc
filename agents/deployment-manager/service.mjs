@@ -1453,7 +1453,7 @@ export async function buildInCloud(ins, deps) {
   const deadline = Date.now() + deps.settings.buildMinutes * 60_000;
   const done = new Set(["SUCCESS", "FAILURE", "TIMEOUT", "CANCELLED", "EXPIRED", "INTERNAL_ERROR"]);
   // A build on a pool is a regional build, read back in its region.
-  const where = ins.tenant && ins.worker_pool ? ["--region", ins.region] : [];
+  const where = (ins.tenant && ins.worker_pool) || ins.harness?.source ? ["--region", ins.region] : [];
   let b = {};
   for (;;) {
     b = parse(must(deps, ["builds", "describe", id, "--project", ins.project, ...where, "--format", "json"], "build"));
