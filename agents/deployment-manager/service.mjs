@@ -559,11 +559,15 @@ export function readInstruction(args, s = SETTINGS) {
   if (!HANDLE_RE.test(handle)) stop("validate", "handle must be the agent's full name, <name>.<email>");
   if (a.request_id !== undefined && !RID_RE.test(String(a.request_id))) stop("validate", "request_id must be the deploy request's id");
   const src = a.source && typeof a.source === "object" ? a.source : {};
-  const repository = String(src.repository ?? "").replace(/\.git$/, "");
-  if (!REPO_RE.test(repository)) stop("validate", "source.repository must be a public GitHub repository address");
-  const path = String(src.path ?? "").replace(/^\/+|\/+$/g, "");
+  // A harness whose plugin comes as a package (harness.source) has no
+  // repository: the package's address stands where the repository does, and
+  // its hash where the commit does. readHarness checks the harness itself.
+  const packaged = a.harness && typeof a.harness === "object" && a.harness.source ? readHarness(a.harness).source : null;
+  const repository = packaged ? packaged.package_url : String(src.repository ?? "").replace(/\.git$/, "");
+  if (!packaged && !REPO_RE.test(repository)) stop("validate", "source.repository must be a public GitHub repository address");
+  const path = packaged ? "" : String(src.path ?? "").replace(/^\/+|\/+$/g, "");
   if (!PATH_RE.test(path) || path.split("/").includes("..")) stop("validate", "source.path must be a folder inside the repository");
-  const commit = String(src.commit ?? "").toLowerCase();
+  const commit = packaged ? packaged.sha256.slice(0, 40) : String(src.commit ?? "").toLowerCase();
   if (!COMMIT_RE.test(commit)) stop("validate", "source.commit must be a full 40-character commit");
   const dockerfile = String(src.dockerfile ?? "Dockerfile");
   if (!dockerfile || !PATH_RE.test(dockerfile) || dockerfile.split("/").includes("..")) stop("validate", "source.dockerfile must be a file inside the folder");
@@ -796,19 +800,41 @@ export const HARNESS_DOCKERFILE = ".agentmesh-harness/Dockerfile";
 const HARNESS_NAME_RE = /^[a-z][a-z0-9-]{1,39}$/;
 const PLUGIN_PATH_RE = /^[A-Za-z0-9_@.][A-Za-z0-9_.@ +-]*(\/[A-Za-z0-9_.@ +-]+)*$/;
 const HARNESS_FILES = ["plugin.json", "mcp.json"];
+/** The files of words a platform writes into a packaged agent beside its own
+ *  (the organization's setup as a skill): skills/<name>/SKILL.md, a few, small. */
+const HARNESS_SKILL_FILE_RE = /^skills\/[a-z0-9][a-z0-9-]{0,39}\/SKILL\.md$/;
+const PACKAGE_HASH_RE = /^[0-9a-f]{64}$/;
+/** The most a catalog agent's package may weigh (the package reader's own). */
+export const PACKAGE_SOURCE_MAX = 32 * 1024 * 1024;
 
 /** The `harness` of a try's install, checked: {name, label, copy: [{from,
- *  to}], files: {"plugin.json", "mcp.json"}}. `copy` names the plugin's own
- *  files at the commit, inside the folder, and where each goes under the
- *  plugin root in the image; `files` are what the platform wrote for the try
- *  (an Agent Plugins manifest, and the MCP servers the try may use). */
+ *  to}], files: {"plugin.json", "mcp.json"}} for a plugin in a repository, or
+ *  {name, label, source: {package_url, sha256}, files} for an agent that comes
+ *  as an Agent Plugins package (a catalog agent): the build fetches the
+ *  package, refuses it unless its sha256 is the one named, and puts all of it
+ *  under the plugin root. `copy` names the plugin's own files at the commit,
+ *  inside the folder, and where each goes under the plugin root in the image;
+ *  `files` are what the platform wrote (an Agent Plugins manifest, the MCP
+ *  servers the agent may use, and for a package, skills/<name>/SKILL.md words
+ *  of the organization's own). */
 export function readHarness(h) {
   if (!h || typeof h !== "object" || Array.isArray(h)) stop("validate", "harness is {name, label, copy, files}");
   const name = String(h.name ?? "");
   if (!HARNESS_NAME_RE.test(name)) stop("validate", "harness.name is a harness in the catalogue, such as opencode");
   const label = String(h.label ?? "").replace(/[\r\n"\\$`]/g, " ").trim().slice(0, 80);
+  let source = null;
+  if (h.source !== undefined && h.source !== null) {
+    const u = String(h.source?.package_url ?? "");
+    let url;
+    try { url = new URL(u); } catch { url = null; }
+    if (!url || url.protocol !== "https:" || url.username || url.password || /^(localhost|\[|\d+\.\d+\.\d+\.\d+$)/.test(url.hostname) || u.length > 500) stop("validate", "harness.source.package_url is the package's https address, by name");
+    const sha = String(h.source?.sha256 ?? "").toLowerCase().replace(/^sha256:/, "");
+    if (!PACKAGE_HASH_RE.test(sha)) stop("validate", "harness.source.sha256 is the package's sha256, 64 hex characters");
+    if (Array.isArray(h.copy) && h.copy.length) stop("validate", "a harness with a package source copies nothing from a repository");
+    source = { package_url: url.href, sha256: sha };
+  }
   const copy = Array.isArray(h.copy) ? h.copy : [];
-  if (!copy.length || copy.length > 200) stop("validate", "harness.copy names from 1 to 200 of the plugin's files or folders");
+  if (!source && (!copy.length || copy.length > 200)) stop("validate", "harness.copy names from 1 to 200 of the plugin's files or folders");
   const pathOk = (p) => typeof p === "string" && p.length <= 200 && PLUGIN_PATH_RE.test(p) && !p.split("/").some((x) => x === ".." || x === ".");
   const out = copy.map((c) => ({ from: String(c?.from ?? ""), to: String(c?.to ?? "") }));
   for (const c of out) {
@@ -816,14 +842,17 @@ export function readHarness(h) {
     if (/^\.agentmesh-harness(\/|$)/.test(c.from) || HARNESS_FILES.includes(c.to)) stop("validate", `harness.copy may not write ${c.to}, which the platform writes`);
   }
   const files = {};
+  let words = 0;
   for (const [k, v] of Object.entries(h.files ?? {})) {
-    if (!HARNESS_FILES.includes(k)) stop("validate", `harness.files holds only ${HARNESS_FILES.join(" and ")}`);
+    const skill = source && HARNESS_SKILL_FILE_RE.test(k);
+    if (!HARNESS_FILES.includes(k) && !skill) stop("validate", `harness.files holds only ${HARNESS_FILES.join(" and ")}${source ? " and skills/<name>/SKILL.md" : ""}`);
     if (typeof v !== "string" || v.length > 65536) stop("validate", `harness.files.${k} is the file's text, at most 64 KiB`);
-    try { JSON.parse(v); } catch { stop("validate", `harness.files.${k} is not JSON`); }
+    if (skill && ++words > 4) stop("validate", "harness.files holds at most four skill files");
+    if (!skill) { try { JSON.parse(v); } catch { stop("validate", `harness.files.${k} is not JSON`); } }
     files[k] = v;
   }
-  if (!files["plugin.json"]) stop("validate", "harness.files carries plugin.json, the Agent Plugins manifest the platform wrote");
-  return { name, label, copy: out, files };
+  if (!source && !files["plugin.json"]) stop("validate", "harness.files carries plugin.json, the Agent Plugins manifest the platform wrote");
+  return { name, label, ...(source ? { source } : {}), copy: out, files };
 }
 
 /** The image a harness try is built on: the harness's entry in the catalogue
@@ -846,6 +875,8 @@ export function harnessDockerfile(image, h) {
     "# A plugin tried under a named harness (docs/harness-contract.md in the AgentMesh",
     "# repository). Written by the deployment manager, not taken from the repository.",
     `FROM ${image}`,
+    // A package is all of it the agent's: its files go under the plugin root first, so what the platform wrote over them wins.
+    ...(h.source ? [`COPY ["package/", "/opt/agent/plugin/"]`] : []),
     ...h.copy.map((c) => `COPY [${q(c.from)}, ${q(`/opt/agent/plugin/${c.to}`)}]`),
     ...Object.keys(h.files).map((k) => `COPY [${q(`.agentmesh-harness/${k}`)}, ${q(`/opt/agent/plugin/${k}`)}]`),
     `ENV HARNESS_LABEL=${q(h.label || "this plugin")}`,
@@ -927,7 +958,7 @@ export function carrySteps(files, dir) {
     cur.push(l);
   }
   flush();
-  const decode = Object.keys(files).map((rel) => `base64 -d ${dir}/${b64(rel)} | gunzip > ${dir}/${rel}`);
+  const decode = Object.keys(files).map((rel) => `${rel.includes("/") ? `mkdir -p ${dir}/${rel.slice(0, rel.lastIndexOf("/"))} ; ` : ""}base64 -d ${dir}/${b64(rel)} | gunzip > ${dir}/${rel}`);
   return { steps, decode };
 }
 
@@ -1055,6 +1086,13 @@ export function buildSubmitArgv(ins, configPath, uploaded = null) {
       ...poolArgv(ins),
       "--service-account", `projects/${ins.project}/serviceAccounts/${ins.builder}`,
       `--gcs-source-staging-dir=gs://${ins.project}_${ins.region}_cloudbuild/source`,
+      "--async", "--format", "json", "--quiet"];
+  }
+  // A catalog agent's package, fetched and checked by this host: the folder it
+  // was unpacked into is the build's source, as for a pooled build.
+  if (uploaded) {
+    return ["builds", "submit", uploaded, "--config", configPath, "--project", ins.project,
+      ...(ins.tenant || ins.builder ? ["--service-account", `projects/${ins.project}/serviceAccounts/${ins.builder}`] : []),
       "--async", "--format", "json", "--quiet"];
   }
   return ["builds", "submit", ins.source.repository,
@@ -1330,6 +1368,40 @@ export async function fetchSourceFolder(ins, dir, deps) {
   return folder;
 }
 
+/** A catalog agent's package, fetched by this host for the build: the address
+ *  the request named, read whole, refused unless its sha256 is the one the
+ *  request named (the platform took that hash from the catalog's own record of
+ *  the package), then unpacked with the package reader (regular files under one
+ *  top folder, nothing that climbs out) into <dir>/src/package/, which the
+ *  harness's Dockerfile copies under the plugin root. Returns the folder to
+ *  upload. */
+export async function fetchPackageFolder(ins, dir, deps) {
+  const want = ins.harness.source;
+  let r;
+  try {
+    r = await deps.fetch(want.package_url, { redirect: "follow", signal: AbortSignal.timeout(120_000) });
+  } catch (e) {
+    stop("build", `the package could not be fetched: ${e.message}`);
+  }
+  if (!r.ok) stop("build", `the package could not be fetched: its address answered ${r.status}`);
+  const bytes = Buffer.from(await r.arrayBuffer());
+  if (bytes.length > PACKAGE_SOURCE_MAX) stop("build", `the package is ${bytes.length} bytes, more than the ${PACKAGE_SOURCE_MAX} a catalog agent's package may weigh`);
+  const got = createHash("sha256").update(bytes).digest("hex");
+  if (got !== want.sha256) stop("build", `the package at its address is sha256 ${got}, and the request named ${want.sha256}: refused, nothing was built from it`);
+  let tar;
+  try { tar = readTarball(bytes); } catch (e) { stop("build", `the package could not be read: ${e.message}`); }
+  const root = join(dir, "src");
+  const pkg = join(root, "package");
+  for (const f of tar.files) {
+    const rel = f.path.split("/").slice(1).join("/");
+    if (!rel) continue;
+    const p = join(pkg, ...rel.split("/"));
+    mkdirSync(dirname(p), { recursive: true });
+    deps.writeFile(p, f.bytes);
+  }
+  return root;
+}
+
 /** The most a repository archive may weigh for a tenant build (100 MB). */
 export const SOURCE_ARCHIVE_MAX = 100 * 1024 * 1024;
 
@@ -1369,7 +1441,7 @@ export async function buildInCloud(ins, deps) {
     }
     deps.writeFile(cfg, JSON.stringify(buildConfig(ins, res.image, wakeHost, layer)));
     const pooled = Boolean(ins.tenant && ins.worker_pool);
-    const uploaded = pooled ? await fetchSourceFolder(ins, dir, deps) : null;
+    const uploaded = ins.harness?.source ? await fetchPackageFolder(ins, dir, deps) : pooled ? await fetchSourceFolder(ins, dir, deps) : null;
     submitted = parse(must(deps, buildSubmitArgv(ins, cfg, uploaded), "build", { timeout: 300_000 }));
   } finally {
     deps.rmdir(dir);
