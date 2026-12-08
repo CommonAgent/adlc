@@ -1091,8 +1091,10 @@ export function buildSubmitArgv(ins, configPath, uploaded = null) {
   // A catalog agent's package, fetched and checked by this host: the folder it
   // was unpacked into is the build's source, as for a pooled build.
   if (uploaded) {
-    return ["builds", "submit", uploaded, "--config", configPath, "--project", ins.project,
+    // Staged where a pooled build's source is: the builder may write there, and the project's default staging bucket is not its to use.
+    return ["builds", "submit", uploaded, "--config", configPath, "--project", ins.project, "--region", ins.region,
       ...(ins.tenant || ins.builder ? ["--service-account", `projects/${ins.project}/serviceAccounts/${ins.builder}`] : []),
+      `--gcs-source-staging-dir=gs://${ins.project}_${ins.region}_cloudbuild/source`,
       "--async", "--format", "json", "--quiet"];
   }
   return ["builds", "submit", ins.source.repository,
