@@ -879,6 +879,8 @@ export function harnessDockerfile(image, h) {
     ...(h.source ? [`COPY ["package/", "/opt/agent/plugin/"]`] : []),
     ...h.copy.map((c) => `COPY [${q(c.from)}, ${q(`/opt/agent/plugin/${c.to}`)}]`),
     ...Object.keys(h.files).map((k) => `COPY [${q(`.agentmesh-harness/${k}`)}, ${q(`/opt/agent/plugin/${k}`)}]`),
+    // A package's files keep the modes its archive gave them, and the harness runs as its own user: they are made readable to it.
+    ...(h.source ? ["RUN chmod -R a+rX /opt/agent/plugin"] : []),
     `ENV HARNESS_LABEL=${q(h.label || "this plugin")}`,
     "",
   ].join("\n");
@@ -1091,8 +1093,10 @@ export function buildSubmitArgv(ins, configPath, uploaded = null) {
   // A catalog agent's package, fetched and checked by this host: the folder it
   // was unpacked into is the build's source, as for a pooled build.
   if (uploaded) {
-    return ["builds", "submit", uploaded, "--config", configPath, "--project", ins.project,
+    // Staged where a pooled build's source is: the builder may write there, and the project's default staging bucket is not its to use.
+    return ["builds", "submit", uploaded, "--config", configPath, "--project", ins.project, "--region", ins.region,
       ...(ins.tenant || ins.builder ? ["--service-account", `projects/${ins.project}/serviceAccounts/${ins.builder}`] : []),
+      `--gcs-source-staging-dir=gs://${ins.project}_${ins.region}_cloudbuild/source`,
       "--async", "--format", "json", "--quiet"];
   }
   return ["builds", "submit", ins.source.repository,
@@ -1451,7 +1455,7 @@ export async function buildInCloud(ins, deps) {
   const deadline = Date.now() + deps.settings.buildMinutes * 60_000;
   const done = new Set(["SUCCESS", "FAILURE", "TIMEOUT", "CANCELLED", "EXPIRED", "INTERNAL_ERROR"]);
   // A build on a pool is a regional build, read back in its region.
-  const where = ins.tenant && ins.worker_pool ? ["--region", ins.region] : [];
+  const where = (ins.tenant && ins.worker_pool) || ins.harness?.source ? ["--region", ins.region] : [];
   let b = {};
   for (;;) {
     b = parse(must(deps, ["builds", "describe", id, "--project", ins.project, ...where, "--format", "json"], "build"));
