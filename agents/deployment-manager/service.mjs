@@ -879,6 +879,8 @@ export function harnessDockerfile(image, h) {
     ...(h.source ? [`COPY ["package/", "/opt/agent/plugin/"]`] : []),
     ...h.copy.map((c) => `COPY [${q(c.from)}, ${q(`/opt/agent/plugin/${c.to}`)}]`),
     ...Object.keys(h.files).map((k) => `COPY [${q(`.agentmesh-harness/${k}`)}, ${q(`/opt/agent/plugin/${k}`)}]`),
+    // A package's files keep the modes its archive gave them, and the harness runs as its own user: they are made readable to it.
+    ...(h.source ? ["RUN chmod -R a+rX /opt/agent/plugin"] : []),
     `ENV HARNESS_LABEL=${q(h.label || "this plugin")}`,
     "",
   ].join("\n");

@@ -44,6 +44,7 @@ test("a packaged harness is read: no repository, its Dockerfile copies the packa
   assert.ok(d.indexOf('COPY ["package/", "/opt/agent/plugin/"]') > 0);
   assert.ok(d.indexOf('COPY ["package/"') < d.indexOf("mcp.json"));
   assert.match(d, /COPY \[".agentmesh-harness\/skills\/agent-setup\/SKILL\.md"/);
+  assert.match(d, /^RUN chmod -R a\+rX \/opt\/agent\/plugin$/m);
   assert.equal(HARNESS_DOCKERFILE, ".agentmesh-harness/Dockerfile");
 });
 
