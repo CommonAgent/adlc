@@ -42,6 +42,10 @@
     "deployer_sa": "tenant-deployer@example-tenants.iam.gserviceaccount.com",
     "builder_sa": "tenant-builder@example-tenants.iam.gserviceaccount.com",
     "waker_sa": "tenant-waker@example-tenants.iam.gserviceaccount.com",
+    "try_builder_sa": "tenant-try-builder@example-tenants.iam.gserviceaccount.com",
+    "try_registry": "us-east1-docker.pkg.dev/example-tenants/tries",
+    "try_adapter_tarball": "https://storage.googleapis.com/agentmesh-releases/mesh-adapter-0.104.0.tgz",
+    "try_adapter_digest": "48f4cbca3f8f68ada6cd880bcfffaa90828128696ff143a596f0e3a0daa270b7",
     "npm_registry": "https://us-east1-npm.pkg.dev/example-tenants/npm-mirror/",
     "build_pool": "projects/example-tenants/locations/us-east1/workerPools/tenant-builds"
   }
