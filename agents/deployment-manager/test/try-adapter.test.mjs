@@ -299,6 +299,33 @@ test("an install with answers runs in the tenant wake shape a person's package t
   assert.equal(row.images.length, 1);
 });
 
+test("an update at the same commit goes through once the adapter layer changed, and is refused while it has not", async () => {
+  const f = fakes();
+  const first = await quietly(() => install(args(), f.deps));
+  assert.equal(first.ok, true, first.error);
+  const token = f.files.get("/t/dr-trytrytrytry.token") ?? "am_single_use_token\n";
+  const again = async () => { f.files.set("/t/dr-trytrytrytry.token", token); return quietly(() => install(args(), f.deps)); };
+  const row = () => f.inventory().find((x) => x.name === "design-agent-k3p9");
+  assert.match(row().built_inputs, /^[0-9a-f]{64}$/);
+
+  const same = await again();
+  assert.equal(same.ok, false);
+  assert.match(same.error, /already runs [0-9a-f]{12} on this adapter layer and harness; an update is a new commit, or a new adapter layer, harness image or answers/);
+
+  const was = row().built_inputs;
+  f.files.set(join(IMAGE_DIR, "http-agent.mjs"), `${f.files.get(join(IMAGE_DIR, "http-agent.mjs"))}\n// fixed\n`);
+  const changed = await again();
+  assert.equal(changed.ok, true, changed.error);
+  assert.equal(changed.act, "update");
+  assert.notEqual(row().built_inputs, was);
+
+  // A row from before built_inputs was kept updates once at the same commit.
+  f.deps.inventory.save(f.inventory().map((x) => { const { built_inputs, ...rest } = x; return rest; }));
+  const old = await again();
+  assert.equal(old.ok, true, old.error);
+  assert.equal(old.act, "update");
+});
+
 test("retire takes an agent tried with answers down completely: service, image, secret, service account and key", async () => {
   const f = fakes();
   const r = await quietly(() => install(args(), f.deps));

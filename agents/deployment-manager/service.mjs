@@ -1444,6 +1444,22 @@ export function readLayer(ins, deps) {
   return { base: tenantBaseImage(read(join("bases", "tenant-catalogue.json")), registry), files };
 }
 
+/** What an install with answers is built from besides its commit, as one
+ *  sha256: the adapter layer as readLayer reads it on this host (the tenant
+ *  image's files, the mesh stage, the harness image) and the answers. Null
+ *  for an install without answers, or when the layer cannot be read here
+ *  (the build then refuses in its own words). Kept on the row as
+ *  built_inputs; a row from before has none, so its first update at the
+ *  same commit goes through. */
+export function buildInputsSha(ins, deps) {
+  if (!ins.answers) return null;
+  try {
+    return createHash("sha256").update(canonical({ layer: readLayer(ins, deps), answers: ins.answers })).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
 /** Build the image in Cloud Build and follow it to the end. */
 export async function buildInCloud(ins, deps) {
   const res = resourcesFor(ins);
@@ -1652,7 +1668,14 @@ export async function install(args, deps) {
       if (over) stop("limits", `refused: ${over}`);
       deps = tenantDeps(deps, ins.deployer);
     }
-    if (updating && before.source?.commit === ins.source.commit) stop("validate", `${ins.name} already runs ${ins.source.commit.slice(0, 12)}; an update is a new commit`);
+    // An update at the same commit goes through when what the image is built
+    // from besides the commit changed (buildInputsSha): a fixed adapter layer,
+    // harness image or set of answer keys reaches the agents already
+    // installed, which a new commit alone could never give them.
+    const inputs = buildInputsSha(ins, deps);
+    if (updating && before.source?.commit === ins.source.commit && (!inputs || before.built_inputs === inputs)) {
+      stop("validate", `${ins.name} already runs ${ins.source.commit.slice(0, 12)}${inputs ? " on this adapter layer and harness" : ""}; an update is a new commit${inputs ? ", or a new adapter layer, harness image or answers" : ""}`);
+    }
     const now = deps.now();
     row = updating
       ? { ...before, state: "updating", updating_to: ins.source.commit }
@@ -1777,6 +1800,7 @@ export async function install(args, deps) {
     const dRec = signRecord(deploymentRecord(ins, res, r, deps.now()), TAG, signer.sign, signer.by);
     const done = {
       ...row, state: "running", source: ins.source, image: build.pinned, image_digest: r.image_digest, revision: ready.revision,
+      ...(inputs ? { built_inputs: inputs } : {}),
       agent_key: key, handle, build_id: build.id, updated_at: deps.now(), claims: ins.claims, cpu: ins.cpu, memory: ins.memory,
       ...(ins.always_on === false ? { wake_idle_seconds: ins.wake_idle_seconds } : { always_on: ins.always_on === true }),
     };
