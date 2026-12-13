@@ -23,3 +23,6 @@ if (process.env.FAKE_HARNESS_DUMP_ENV === "1") {
 }
 const say = process.env.FAKE_HARNESS_SAY ?? "the harness answered this turn";
 if (say) process.stdout.write(say);
+// FAKE_HARNESS_ASK=<question> ends the turn with a question (question.md), the
+// third way a turn ends (docs/harness-contract.md, rule 2).
+if (process.env.FAKE_HARNESS_ASK) writeFileSync(join(jobDir, "question.md"), `${process.env.FAKE_HARNESS_ASK}\n`);

@@ -272,3 +272,77 @@ test("what was connected reaches the agent's server: its keys' settings, and the
   assert.equal(none.HTTPS_PROXY, undefined);
   assert.equal(none.DESIGN_AGENT_SANDBOX, "host");
 });
+
+// ── the conversation so far, and a turn that asks (docs/harness-contract.md rule 2)
+
+/** A conversation file and one earlier file, as the adapter downloads them. */
+function conversationFiles(root, turns) {
+  const conv = join(root, "dl-conversation.json");
+  const earlier = join(root, "dl-brief.txt");
+  writeFileSync(conv, JSON.stringify({ format: "agentmesh-conversation-v1", context_id: "ctx-1", turns }));
+  writeFileSync(earlier, "the brief, as first sent");
+  return [
+    { name: "conversation.json", media_type: "application/vnd.agentmesh.conversation+json", ref: "ref-conv", path: conv },
+    { name: "brief.txt", media_type: "text/plain", ref: "ref-brief", path: earlier },
+  ];
+}
+const TURNS = [
+  { from: "requester", text: "Write a tagline for our launch.", files: [{ name: "brief.txt", media_type: "text/plain", ref: "ref-brief" }] },
+  { from: "agent", text: "Who is the launch for?", asks: true, files: [] },
+];
+
+test("a continuing turn hands the agent the conversation so far, and its earlier files are not this message's attachments", async () => {
+  const j = await job({ answers: { conversation: "conversation", attach: undefined } });
+  const files = conversationFiles(j.root, TURNS);
+  writeFileSync(j.env.MESH_MESSAGE_FILE, JSON.stringify({ id: "m2", task_id: "task-1", from: "USENDER", text: "Small bakeries.", files }));
+  const r = await answerOne(j.env, { pollMs: 50 });
+  j.remember();
+  assert.equal(r.status, "answered", r.reply);
+  const doc = JSON.parse(read(join(j.jobDir, "conversation.json")));
+  assert.equal(doc.turns.length, 2);
+  assert.equal(doc.turns[1].asks, true);
+  const placed = doc.turns[0].files[0].path;
+  assert.ok(placed && read(placed) === "the brief, as first sent", "the earlier file is in the job folder, its path in the turn");
+  const ask = j.events().find((e) => e.event === "ask");
+  assert.equal(ask.text, "Small bakeries.", "the new message's words, as they were");
+  assert.equal(ask.conversation?.turns?.length, 2, "the conversation went under the field answers.json names");
+  assert.equal(JSON.parse(read(join(j.jobDir, "outcome.json"))).conversation_turns, 2);
+});
+
+test("a first message is unchanged: no conversation in the job folder and none in the ask", async () => {
+  const j = await job({ answers: { conversation: "conversation" } });
+  const r = await answerOne(j.env, { pollMs: 50 });
+  j.remember();
+  assert.equal(r.status, "answered");
+  assert.ok(!existsSync(join(j.jobDir, "conversation.json")));
+  assert.equal(j.events().find((e) => e.event === "ask").conversation, null);
+});
+
+test("a conversation over the limit is refused in words and nothing is asked", async () => {
+  const j = await job({ answers: { conversation: "conversation" } });
+  const many = Array.from({ length: 201 }, (_, i) => ({ from: i % 2 ? "agent" : "requester", text: `turn ${i}`, files: [] }));
+  writeFileSync(j.env.MESH_MESSAGE_FILE, JSON.stringify({ id: "m3", task_id: "task-1", from: "USENDER", text: "and again", files: conversationFiles(j.root, many) }));
+  const r = await answerOne(j.env, { pollMs: 50 });
+  j.remember();
+  assert.equal(r.status, "no answer");
+  assert.match(r.reply, /longer than one turn here may carry \(201 turns; the most is 200 turns/);
+  assert.ok(!j.events().some((e) => e.event === "ask"), "nothing was asked");
+});
+
+test("a turn the agent ends with a question is written to question.md, and the job exits 0 as asked", async () => {
+  const j = await job({ answers: { asks: "needs_input" }, message: { text: "write it, and ask me first" } });
+  const r = await answerOne(j.env, { pollMs: 50 });
+  j.remember();
+  assert.equal(r.status, "needs_input");
+  assert.equal(exitCodeOf(r.status), 0);
+  assert.equal(read(join(j.jobDir, "question.md")).trim(), "Who is it for?");
+  assert.equal(JSON.parse(read(join(j.jobDir, "outcome.json"))).status, "needs_input");
+});
+
+test("an agent that does not say asks is never read as asking", async () => {
+  const j = await job({ message: { text: "write it, and ask me first" } });
+  const r = await answerOne(j.env, { pollMs: 50 });
+  j.remember();
+  assert.equal(r.status, "answered");
+  assert.ok(!existsSync(join(j.jobDir, "question.md")));
+});

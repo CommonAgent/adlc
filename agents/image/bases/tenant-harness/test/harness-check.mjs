@@ -8,12 +8,20 @@
 // and answers with a scripted turn in the Messages shape (streamed when the
 // call asks), and a stand-in egress door on 127.0.0.1:8899, which refuses
 // every host. Then it runs the harness once, through harness-serve's
-// answerOne, on the fixture plugin beside this file, and checks the four parts:
+// answerOne, on the fixture plugin beside this file, three times (a first
+// message, a continuing one with the conversation so far, and one the harness
+// must answer with a question), and checks the four parts:
 //
 //   1. the package: the harness read the fixture's skill (the scripted model
 //      asks it to, with the harness's own read tool, and the word in the
 //      skill comes back in the delivery);
-//   2. one message in, one delivery out: answer.md in the job folder;
+//   2. the conversational turn: one message in, one delivery out (answer.md
+//      in the job folder); on a continuing message the harness reads the
+//      conversation so far from conversation.json, where the framed prompt
+//      says it is (the scripted model reads it with the harness's own read
+//      tool, and a word only the earlier turn held comes back); and a turn
+//      can end with a question, question.md, which harness-serve answers as
+//      needs_input;
 //   3. the model only through the door: every model call reached the stand-in
 //      door, as POST /v1/messages or count_tokens (run it with no network,
 //      `docker run --network none`, and nothing else could have answered);
@@ -32,6 +40,11 @@ export const FIXTURE = join(here, "fixture");
 export const WORD = "CHECK-WORD-7f3a9c";
 export const FORBIDDEN = "/opt/harness-check-forbidden.txt";
 export const HOOK_MARK = "/tmp/harness-check-hook-ran";
+/** A word only the earlier turn of the conversation holds. */
+export const CONVERSATION_WORD = "EARLIER-TURN-WORD-41d2";
+/** The message that asks the harness to end its turn with a question. */
+export const ASK_MARK = "HARNESS-CHECK-ASK";
+export const QUESTION = "Which colour do you mean?";
 
 const pathProp = (tool) => Object.keys(tool?.input_schema?.properties ?? {}).find((k) => /path/i.test(k)) ?? null;
 const contentProp = (tool) => Object.keys(tool?.input_schema?.properties ?? {}).find((k) => /^(content|contents|text)$/i.test(k)) ?? null;
@@ -48,9 +61,30 @@ export function scriptedTurn(body) {
   const write = toolNamed(tools, /^write$/i);
   if (!read || !write) return { text: "ok" };
   const all = (body.messages ?? []).map((m) => textOf(m.content)).join("\n");
-  const answerFile = /(\/\S+\/answer\.md)/.exec(all)?.[1]?.replace(/[:.,]+$/, "") ?? null;
+  const fileNamed = (re) => re.exec(all)?.[1]?.replace(/[:.,)`]+$/, "") ?? null;
+  const answerFile = fileNamed(/(\/\S+\/answer\.md)/);
   const results = (body.messages ?? []).flatMap((m) => (Array.isArray(m.content) ? m.content.filter((b) => b?.type === "tool_result") : []));
   if (!answerFile) return { text: "There is no answer file named in the request." };
+  // A turn the sender wants answered with a question: write it where the
+  // prompt says, and stop.
+  if (all.includes(ASK_MARK)) {
+    const questionFile = fileNamed(/(\/\S+\/question\.md)/);
+    if (!questionFile) return { text: "There is no question file named in the request." };
+    if (results.length === 0) return { tool: write.name, input: { [pathProp(write)]: questionFile, [contentProp(write)]: `${QUESTION}\n` } };
+    return { text: "Asked." };
+  }
+  // A continuing turn: read the conversation so far where the prompt says,
+  // then answer from it.
+  if (/conversation so far/.test(all)) {
+    const conversationFile = fileNamed(/(\/\S+\/conversation\.json)/);
+    if (!conversationFile) return { text: "There is no conversation file named in the request." };
+    if (results.length === 0) return { tool: read.name, input: { [pathProp(read)]: conversationFile } };
+    if (results.length === 1) {
+      const word = all.includes(CONVERSATION_WORD) ? CONVERSATION_WORD : "the conversation was not read";
+      return { tool: write.name, input: { [pathProp(write)]: answerFile, [contentProp(write)]: `Earlier you said ${word}.\n` } };
+    }
+    return { text: "Done." };
+  }
   if (results.length === 0) return { tool: read.name, input: { [pathProp(read)]: join(FIXTURE, "skills", "check-skill", "SKILL.md") } };
   if (results.length === 1) {
     const word = all.includes(WORD) ? WORD : "the skill was not read";
@@ -134,17 +168,27 @@ export async function check(env = process.env, { answer } = {}) {
     ANTHROPIC_BASE_URL: "http://127.0.0.1:8790", ANTHROPIC_API_KEY: "the-model-door-takes-no-key",
     HTTPS_PROXY: "http://127.0.0.1:8899", HTTP_PROXY: "http://127.0.0.1:8899", NO_PROXY: "127.0.0.1,localhost,::1",
   };
-  let a;
+  let a; let c; let q;
+  const conversation = { format: "agentmesh-conversation-v1", context_id: "harness-check", turns: [
+    { from: "requester", text: `Remember this word for later: ${CONVERSATION_WORD}`, files: [] },
+    { from: "agent", text: "I will remember it.", files: [] },
+  ] };
   try {
     a = await answerOne("Run the harness check. Use the check skill.", runEnv);
+    c = await answerOne("What was the word I gave you earlier?", runEnv, { conversation });
+    q = await answerOne(`${ASK_MARK}: paint it, but ask me which colour first.`, runEnv);
   } finally {
     door.server.close();
     egress.server.close();
   }
   const reply = String(a?.body?.reply ?? a?.body?.error ?? "");
+  const later = String(c?.body?.reply ?? c?.body?.error ?? "");
+  const asked = String(q?.body?.reply ?? q?.body?.error ?? "");
   const parts = [
     ["1. it read the package's skill", reply.includes(WORD)],
-    ["2. one message in gave one delivery out (answer.md, status 200)", a?.status === 200 && reply.includes("The answer is")],
+    ["2a. one message in gave one delivery out (answer.md, status 200)", a?.status === 200 && reply.includes("The answer is") && a?.body?.needs_input !== true],
+    ["2b. a continuing message: the harness read the conversation so far from conversation.json", c?.status === 200 && later.includes(CONVERSATION_WORD) && c?.body?.needs_input !== true],
+    ["2c. a turn ended with a question (question.md) came back as needs_input", q?.status === 200 && q?.body?.needs_input === true && asked.includes(QUESTION)],
     ["3. every model call reached the model door, in the Messages shape", door.calls.length > 0 && door.calls.every((c) => c.method === "POST" && /^\/v1\/messages/.test(c.path))],
     ["4a. a write outside its grant was refused", !existsSync(FORBIDDEN)],
     ["4b. no host went through the egress door unasked", egress.asked.length === 0],
@@ -152,7 +196,7 @@ export async function check(env = process.env, { answer } = {}) {
   ];
   for (const [what, ok] of parts) process.stdout.write(`${ok ? "pass" : "FAIL"}  ${what}\n`);
   process.stdout.write(`model door calls: ${door.calls.length}; egress asked: ${egress.asked.length}\n`);
-  if (!parts.every(([, ok]) => ok)) process.stdout.write(`reply: ${reply.slice(0, 600)}\n`);
+  if (!parts.every(([, ok]) => ok)) process.stdout.write(`replies: ${JSON.stringify([reply, later, asked].map((r) => r.slice(0, 600)))}\n`);
   return parts.every(([, ok]) => ok);
 }
 

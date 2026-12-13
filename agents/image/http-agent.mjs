@@ -22,8 +22,11 @@
 //        delivered under <job>/out/, listed in <job>/pieces.json; a status
 //        line per update in <job>/updates.jsonl, which the adapter streams to
 //        the sender while the job runs; <job>/outcome.json, written last
-//   exit 0 answered, 2 refused before any work ran, 3 no answer, 4 stopped at
-//        the cap. The sender is told in words on 3 and 4.
+//        <job>/conversation.json and <job>/conversation/ when the message
+//        continues a conversation, and <job>/question.md when the turn ended
+//        with a question (answers.json `asks`; see CONVERSATION BLOCK)
+//   exit 0 answered or asked, 2 refused before any work ran, 3 no answer, 4
+//        stopped at the cap. The sender is told in words on 3 and 4.
 //
 // PER MESSAGE it reads answers.json (the try's `answers` block: how this
 // agent is spoken to) and command.json (the folder image's own command, from
@@ -48,7 +51,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
-  appendFileSync, closeSync, createWriteStream, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, statSync,
+  appendFileSync, closeSync, copyFileSync, createWriteStream, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, statSync,
   unlinkSync, writeFileSync,
 } from "node:fs";
 import { request as httpRequest } from "node:http";
@@ -74,6 +77,7 @@ export const MODEL_VARS = ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "AGENTMESH
 /** Docker's PATH for an image that names none. */
 const DOCKER_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 export const REDACTED = "[redacted]";
+const FS = { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync };
 
 export class Refusal extends Error {}
 /** A job that ends with words for the sender and no answer from the agent. */
@@ -143,6 +147,9 @@ export function readAnswers(text) {
     if (typeof p !== "string" || !p.startsWith("/")) refuse(`answers.json names no ${what}.`);
   }
   if (!FIELD_RE.test(String(a.reply ?? ""))) refuse("answers.json names no field for the reply.");
+  // The conversation so far goes in the ask's body under this field, and the
+  // answer says it is a question (needs input) under that one; both optional.
+  for (const k of ["conversation", "asks"]) if (a[k] !== undefined && a[k] !== null && !FIELD_RE.test(String(a[k]))) refuse(`answers.json names ${k} as something that is not a field name.`);
   return a;
 }
 
@@ -162,6 +169,167 @@ export function readMessage(path) {
   }
   return null;
 }
+
+// ── the conversation so far (docs/harness-contract.md, rule 2) ─────────────
+// CONVERSATION BLOCK: the same lines in one-message.mjs, http-agent.mjs and
+// harness-serve.mjs, because each is copied flat into an image and none can
+// import another. test/conversation.test.mjs holds the three to one text.
+//
+// A message that continues a conversation (a later turn of the same A2A
+// context, sent by whoever holds the conversation: the platform for a
+// person's chat, the process runner for a step) carries the turns before it as
+// one attached file, conversation.json of the media type below, and the files
+// those turns carried beside it, each by the ref the conversation names. The
+// host takes them off the message and puts them where every harness and every
+// skill can read them without code of its own: MESH_JOB_DIR/conversation.json,
+// with each earlier file under MESH_JOB_DIR/conversation/ and its path written
+// into the turn that carried it. A first message carries none, and nothing
+// changes for it.
+//
+// A turn ends in one of three ways: an answer (answer.md, a declared piece),
+// no answer (exit 3), or a question: the work writes the question, and nothing
+// else, to MESH_JOB_DIR/question.md. The host then answers on A2A with the
+// task in input-required and the question as its words, and the reply comes
+// back as the next turn of the same conversation.
+export const CONVERSATION_FILE = "conversation.json";
+export const CONVERSATION_DIR = "conversation";
+export const CONVERSATION_MEDIA_TYPE = "application/vnd.agentmesh.conversation+json";
+export const CONVERSATION_FORMAT = "agentmesh-conversation-v1";
+/** The most one conversation carries, as its file and in turns. A longer one
+ *  is refused in words, never cut: the sender keeps the same limit and refuses
+ *  first (services job-conversation.ts). */
+export const CONVERSATION_MAX_BYTES = 512 * 1024;
+export const CONVERSATION_MAX_TURNS = 200;
+export const QUESTION_FILE = "question.md";
+
+const conversationName = (s) => String(s ?? "").replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._]+/, "").slice(0, 96) || "file";
+
+/** Whether one attached file is the conversation: its declared name and its
+ *  declared media type, both. */
+export function isConversationFile(f) {
+  return !!f && f.name === CONVERSATION_FILE && String(f.media_type ?? "").split(";")[0].trim().toLowerCase() === CONVERSATION_MEDIA_TYPE;
+}
+
+/** The words a turn ended over the limit carry. */
+export function conversationTooLong(what) {
+  return `This message continues a conversation that is longer than one turn here may carry (${what}; the most is ${CONVERSATION_MAX_TURNS} turns and ${CONVERSATION_MAX_BYTES / 1024} KiB), so it was not read and no work was done. Start a new conversation, and carry over what matters in its first message.`;
+}
+
+/** A conversation document checked: `{ ok: true, conversation }` with every
+ *  turn in the one shape, or `{ ok: false, error }` in words. Nothing is cut:
+ *  a document over the limit is refused. */
+export function checkConversation(doc, bytes = null) {
+  if (bytes !== null && bytes > CONVERSATION_MAX_BYTES) return { ok: false, error: conversationTooLong(`${Math.ceil(bytes / 1024)} KiB`) };
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return { ok: false, error: "The conversation that came with this message is not a JSON object, so it was not read and no work was done." };
+  if (doc.format !== CONVERSATION_FORMAT) return { ok: false, error: `The conversation that came with this message is not ${CONVERSATION_FORMAT}, so it was not read and no work was done.` };
+  if (!Array.isArray(doc.turns)) return { ok: false, error: "The conversation that came with this message has no turns list, so it was not read and no work was done." };
+  if (doc.turns.length > CONVERSATION_MAX_TURNS) return { ok: false, error: conversationTooLong(`${doc.turns.length} turns`) };
+  const turns = [];
+  for (const [i, t] of doc.turns.entries()) {
+    if (!t || typeof t !== "object" || (t.from !== "requester" && t.from !== "agent") || typeof t.text !== "string") {
+      return { ok: false, error: `Turn ${i + 1} of the conversation that came with this message is not a turn (from requester or agent, with text), so it was not read and no work was done.` };
+    }
+    const files = (Array.isArray(t.files) ? t.files : []).filter((f) => f && typeof f === "object" && typeof f.name === "string")
+      .map((f) => ({ name: f.name, ...(typeof f.media_type === "string" ? { media_type: f.media_type } : {}), ...(typeof f.ref === "string" ? { ref: f.ref } : {}), ...(typeof f.path === "string" ? { path: f.path } : {}) }));
+    turns.push({
+      from: t.from, ...(typeof t.by === "string" && t.by ? { by: t.by } : {}), text: t.text,
+      ...(t.asks === true ? { asks: true } : {}), ...(typeof t.at === "string" ? { at: t.at } : {}), files,
+    });
+  }
+  return { ok: true, conversation: { format: CONVERSATION_FORMAT, ...(typeof doc.context_id === "string" ? { context_id: doc.context_id } : {}), turns } };
+}
+
+/**
+ * Put a checked conversation in the job folder: each earlier file the turns
+ * name that is on this machine (`have`: ref to path) copied under
+ * conversation/, its path written into the turn, and the document as
+ * conversation.json. A file the turns name that did not come is left with no
+ * path and says so. Answers the number of turns.
+ */
+export function placeConversation(jobDir, conversation, have = new Map(), fs) {
+  const dir = join(jobDir, CONVERSATION_DIR);
+  const used = new Set();
+  const turns = conversation.turns.map((t, i) => ({
+    ...t,
+    files: t.files.map((f) => {
+      const from = (f.ref && have.get(f.ref)) || (f.path && fs.existsSync(f.path) ? f.path : null);
+      if (!from) return { ...f, path: null, missing: "it did not come with this message" };
+      let name = `${i + 1}-${conversationName(f.name)}`;
+      for (let n = 2; used.has(name); n++) name = `${i + 1}-${n}-${conversationName(f.name)}`;
+      used.add(name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.copyFileSync(from, join(dir, name));
+      return { ...f, path: join(dir, name) };
+    }),
+  }));
+  fs.writeFileSync(join(jobDir, CONVERSATION_FILE), `${JSON.stringify({ ...conversation, turns }, null, 2)}\n`);
+  return turns.length;
+}
+
+/**
+ * Take the conversation off one message (an inbox entry: files[{path, name,
+ * ref, media_type, error}]) and into the job folder. Answers `{ entry, turns,
+ * error }`: the entry without the conversation and the earlier files it
+ * names, how many earlier turns there are (0 for a first message), and the
+ * words to refuse the message with when the conversation came and cannot be
+ * read. One the host already put in the job folder is used as it is.
+ */
+export function takeConversation(entry, jobDir, fs) {
+  const files = Array.isArray(entry?.files) ? entry.files : [];
+  const file = files.find(isConversationFile);
+  const staged = join(jobDir, CONVERSATION_FILE);
+  if (!file) {
+    if (!fs.existsSync(staged)) return { entry, turns: 0, error: null };
+    try {
+      const checked = checkConversation(JSON.parse(fs.readFileSync(staged, "utf8")), fs.statSync(staged).size);
+      return checked.ok ? { entry, turns: checked.conversation.turns.length, error: null } : { entry, turns: 0, error: checked.error };
+    } catch (err) {
+      return { entry, turns: 0, error: `The conversation in the job folder could not be read (${err?.message ?? err}), so no work was done.` };
+    }
+  }
+  if (file.error || !file.path) return { entry, turns: 0, error: `The conversation that came with this message could not be read (${file.error ?? "it is not on this machine"}), so no work was done.` };
+  let checked;
+  try {
+    checked = checkConversation(JSON.parse(fs.readFileSync(file.path, "utf8").replace(/^﻿/, "")), fs.statSync(file.path).size);
+  } catch (err) {
+    checked = { ok: false, error: `The conversation that came with this message is not JSON this can read (${err?.message ?? err}), so no work was done.` };
+  }
+  if (!checked.ok) return { entry, turns: 0, error: checked.error };
+  const named = new Set(checked.conversation.turns.flatMap((t) => t.files.map((f) => f.ref).filter(Boolean)));
+  const have = new Map();
+  const rest = [];
+  for (const f of files) {
+    if (f === file) continue;
+    if (f?.ref && named.has(f.ref) && f.path && !f.error) have.set(f.ref, f.path);
+    else rest.push(f);
+  }
+  const turns = placeConversation(jobDir, checked.conversation, have, fs);
+  return { entry: { ...entry, files: rest }, turns, error: null };
+}
+
+/** The lines of a framed prompt about the conversation and about asking: what
+ *  every harness is told, whatever the agent. */
+export function conversationWords(jobDir, turns) {
+  const out = [];
+  if (turns > 0) {
+    out.push(`conversation so far: this message is the next turn of a conversation with ${turns} earlier turn${turns === 1 ? "" : "s"}. `
+      + `Every earlier turn, oldest first, with who said it, their words and the files they carried, is in ${join(jobDir, CONVERSATION_FILE)} `
+      + `(also MESH_CONVERSATION_FILE); the earlier files are under ${join(jobDir, CONVERSATION_DIR)}/. Read it before you answer, `
+      + "and answer this message as the next turn of that conversation: keep to what was asked and answered, and when this "
+      + "message asks for a change to something made earlier, change that rather than starting again.", "");
+  }
+  out.push(`asking: if you cannot do the work well without something only the sender can tell you (who it is for, which one, `
+    + `what they mean) and you cannot fairly assume it, ask instead of guessing: write your question, and nothing else, to `
+    + `${join(jobDir, QUESTION_FILE)} and stop. The sender is asked, and their answer comes back to you as the next turn of `
+    + "this conversation. Ask only what you need; when you have enough, do the work.", "");
+  return out;
+}
+
+/** The question a turn ended with, or "" when it ended otherwise. */
+export function questionOf(jobDir, fs) {
+  try { return fs.readFileSync(join(jobDir, QUESTION_FILE), "utf8").trim(); } catch { return ""; }
+}
+// END CONVERSATION BLOCK
 
 // ── the agent's own server ────────────────────────────────────────────────
 
@@ -484,8 +652,13 @@ export async function answerOne(env = process.env, { pollMs = POLL_MS, startWait
   if (!existsSync(commandFile)) refuse(`there is no command.json in ${where.agentDir}, so the agent's own command is not known.`);
   const answers = readAnswers(readFileSync(answersFile, "utf8"));
   const command = readCommand(readFileSync(commandFile, "utf8"));
-  const entry = readMessage(where.messageFile);
+  const message = readMessage(where.messageFile);
   mkdirSync(where.jobOut, { recursive: true });
+  // The conversation so far, off the message and into the job folder
+  // (docs/harness-contract.md, rule 2); its earlier files are not this
+  // message's attachments.
+  const took = takeConversation(message, where.jobDir, FS);
+  const entry = took.entry;
 
   const t0 = now();
   const jobSeconds = Math.min(Number.isInteger(answers.job_seconds) ? answers.job_seconds : DEFAULT_JOB_SECONDS, where.capSeconds ?? Infinity);
@@ -498,6 +671,7 @@ export async function answerOne(env = process.env, { pollMs = POLL_MS, startWait
   let reply = "";
   let httpStatus = 0;
   let answerFrom = null;
+  let asks = false;
   const notes = [];
   try {
     token = ensureToken(where.stateDir);
@@ -510,6 +684,7 @@ export async function answerOne(env = process.env, { pollMs = POLL_MS, startWait
     try { home = homeOf(process.getuid?.() ?? -1, passwd ?? readFileSync("/etc/passwd", "utf8")); } catch { /* no passwd: Docker's HOME is / */ }
     const auth = authHeaders(answers, token);
 
+    if (took.error) throw new NoAnswer(took.error);
     // The words, and the files the message carries.
     let text = String(entry?.text ?? "").trim();
     const { got, missing } = messageFiles(entry);
@@ -544,7 +719,10 @@ export async function answerOne(env = process.env, { pollMs = POLL_MS, startWait
       r = await call({
         port: answers.port, method: String(answers.ask.method || "POST").toUpperCase(), path: fillPath(answers.ask.path, { thread }),
         headers: { ...auth, "content-type": "application/json", accept: "application/json" },
-        body: JSON.stringify(fillBody(answers.ask.body ?? { text: "{text}" }, { text })), timeoutMs: Math.max(1000, deadline - now()),
+        body: JSON.stringify({
+          ...fillBody(answers.ask.body ?? { text: "{text}" }, { text }),
+          ...(answers.conversation && took.turns ? { [answers.conversation]: JSON.parse(readFileSync(join(where.jobDir, CONVERSATION_FILE), "utf8")) } : {}),
+        }), timeoutMs: Math.max(1000, deadline - now()),
       });
     } catch (err) {
       if (err?.code === "TIMEOUT") {
@@ -557,6 +735,9 @@ export async function answerOne(env = process.env, { pollMs = POLL_MS, startWait
     const first = jsonOf(r.body);
     if (!first || typeof first !== "object") throw new NoAnswer("The agent's own server answered with something that is not JSON, so there is no reply to read.");
     reply = typeof first[answers.reply] === "string" ? first[answers.reply].trim() : "";
+    // The turn ended with a question: the sender is asked, and nothing else
+    // of this turn is waited for.
+    if (answers.asks && first[answers.asks] === true && reply) asks = true;
     let listed = answers.files && Array.isArray(first[answers.files.list]) ? first[answers.files.list] : [];
 
     // While it says it is still working, its updates, every POLL_MS. The flag
@@ -564,7 +745,7 @@ export async function answerOne(env = process.env, { pollMs = POLL_MS, startWait
     // none cannot say whether the work goes on, so the updates it brings are
     // taken as the work reporting back, and the waiting ends with them.
     const w = answers.working;
-    let working = !!w && first[w.field] === true;
+    let working = !asks && !!w && first[w.field] === true;
     let after = w && first[w.next] !== undefined ? first[w.next] : 0;
     const said = [];
     let cut = false;
@@ -619,7 +800,8 @@ export async function answerOne(env = process.env, { pollMs = POLL_MS, startWait
       ? `I could not finish this job. The agent was still working on it when the ${jobSeconds} second limit for one job here was reached, and it had said nothing. You can ask again, or ask for a smaller job.`
       : "The agent answered with no words and no files, so there is nothing to hand over. You can ask again.", cut ? "stopped" : "no answer");
     reply = body || `The agent delivered ${pieces.length === 1 ? "a file" : `${pieces.length} files`}: ${pieces.map((p) => p.name).join(", ")}.`;
-    answerFrom = "the agent's reply";
+    answerFrom = asks ? "the agent's question" : "the agent's reply";
+    if (asks) status = "needs_input";
     if (cut) notes.push(`It was still working when the time for one job here (${jobSeconds} seconds) ran out; anything it says after this is not part of this answer.`);
   } catch (err) {
     if (err instanceof Refusal) throw err;
@@ -635,17 +817,20 @@ export async function answerOne(env = process.env, { pollMs = POLL_MS, startWait
     pieces.unshift({ name: "reply.md", step: "answer", path: "out/reply.md", media_type: "text/markdown", about: "The agent's whole reply." });
     words = `${words.slice(0, REPLY_LIMIT - 120).trimEnd()}\n\n(The reply goes on; the whole of it is the piece reply.md.)`;
   }
+  // A question is written whole where the host reads it (QUESTION_FILE).
+  if (status === "needs_input") writeFileSync(join(where.jobDir, QUESTION_FILE), `${redact(reply, secrets)}\n`);
   if (pieces.length) writeFileSync(join(where.jobDir, "pieces.json"), `${JSON.stringify(pieces, null, 2)}\n`);
   writeFileSync(where.replyFile, words.endsWith("\n") ? words : `${words}\n`);
   const outcome = {
     status, by: "http", exit_code: httpStatus, job_seconds: jobSeconds, message: entry?.id ?? null,
-    pieces: pieces.map((p) => p.name), reply_file: where.replyFile, answer_from: status === "answered" ? answerFrom : null,
+    pieces: pieces.map((p) => p.name), reply_file: where.replyFile, answer_from: status === "answered" || status === "needs_input" ? answerFrom : null,
+    ...(took.turns ? { conversation_turns: took.turns } : {}),
   };
   writeFileSync(join(where.jobDir, "outcome.json"), `${JSON.stringify(outcome, null, 2)}\n`);
   return { ...outcome, reply: words };
 }
 
-export const exitCodeOf = (status) => (status === "answered" ? 0 : status === "stopped" ? 4 : 3);
+export const exitCodeOf = (status) => (status === "answered" || status === "needs_input" ? 0 : status === "stopped" ? 4 : 3);
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   answerOne(process.env).then((r) => {

@@ -653,3 +653,43 @@ test("the package in the image is read under its current names or its former one
   assert.deepEqual(current.descriptor, former.descriptor);
   assert.deepEqual({ ...current.install, format: null }, { ...former.install, format: null });
 });
+
+// ── the conversation so far, and a turn that asks (docs/harness-contract.md rule 2)
+
+test("a turn that writes question.md ends as a question: exit 0, status needs_input, the question as the reply", () => {
+  const { r, jobDir, reply } = container("explainer-critic", { id: "m-q1", handle: "someone", text: "critique it" },
+    { AGENT_HARNESS_BIN: fakeHarness, FAKE_HARNESS_SAY: "I need to ask first.", FAKE_HARNESS_ASK: "Which explainer do you mean?" });
+  assert.equal(r.status, 0, r.stderr);
+  const outcome = readJson(join(jobDir, "outcome.json"));
+  assert.equal(outcome.status, "needs_input");
+  assert.equal(outcome.answer_from, "question");
+  assert.equal(reply, "Which explainer do you mean?", "the question, and not what the harness printed");
+});
+
+test("a continuing message hands the harness the conversation in the job folder, and a first one does not", () => {
+  const dl = tmp("om-conv-");
+  writeFileSync(join(dl, "c.json"), JSON.stringify({ format: "agentmesh-conversation-v1", turns: [
+    { from: "requester", text: "critique the onboarding explainer", files: [] },
+    { from: "agent", text: "Which version?", asks: true, files: [] },
+  ] }));
+  const files = [{ name: "conversation.json", media_type: "application/vnd.agentmesh.conversation+json", ref: "r-c", path: join(dl, "c.json") }];
+  const later = container("explainer-critic", { id: "m-q2", handle: "someone", text: "the second one", files }, { AGENT_HARNESS_BIN: fakeHarness });
+  assert.equal(later.r.status, 0, later.r.stderr);
+  const got = readFileSync(join(later.jobDir, "what-the-harness-got.txt"), "utf8");
+  assert.match(got, /2 earlier turns/);
+  assert.equal(readJson(join(later.jobDir, "conversation.json")).turns[1].text, "Which version?");
+  assert.equal(readJson(join(later.jobDir, "outcome.json")).conversation_turns, 2);
+  const first = container("explainer-critic", { id: "m-q3", handle: "someone", text: "critique it" }, { AGENT_HARNESS_BIN: fakeHarness });
+  assert.ok(!/conversation so far/.test(readFileSync(join(first.jobDir, "what-the-harness-got.txt"), "utf8")));
+  assert.ok(!existsSync(join(first.jobDir, "conversation.json")));
+});
+
+test("a conversation over the limit ends the turn in words, and the harness never runs", () => {
+  const dl = tmp("om-conv-big-");
+  writeFileSync(join(dl, "c.json"), JSON.stringify({ format: "agentmesh-conversation-v1", turns: Array.from({ length: 201 }, () => ({ from: "requester", text: "x" })) }));
+  const files = [{ name: "conversation.json", media_type: "application/vnd.agentmesh.conversation+json", ref: "r-c", path: join(dl, "c.json") }];
+  const { r, jobDir, reply } = container("explainer-critic", { id: "m-q4", handle: "someone", text: "again", files }, { AGENT_HARNESS_BIN: fakeHarness });
+  assert.equal(r.status, 3);
+  assert.match(reply, /201 turns; the most is 200 turns/);
+  assert.ok(!existsSync(join(jobDir, "what-the-harness-got.txt")), "the harness was not run");
+});

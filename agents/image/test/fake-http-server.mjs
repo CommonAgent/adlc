@@ -11,7 +11,9 @@
 //
 //   a message whose text says "background" leaves work running (working:
 //   true), and the first poll brings one update; with FAKE_POLL_FLAG=1 the
-//   poll answers say working: false as well.
+//   poll answers say working: false as well. A message whose text says "ask
+//   me" is answered with a question (needs_input: true). The conversation so
+//   far, when the body carries one, is recorded with the ask.
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
 
@@ -40,8 +42,9 @@ createServer((req, res) => {
     if (req.headers.authorization !== `Bearer ${token}`) { record({ event: "refused", path: url.pathname }); return json(res, 401, { detail: "unauthorized" }); }
     let m;
     if (req.method === "POST" && (m = /^\/threads\/([^/]+)\/messages$/.exec(url.pathname))) {
-      const { text } = JSON.parse(body.toString("utf8"));
-      record({ event: "ask", thread: decodeURIComponent(m[1]), text });
+      const { text, conversation } = JSON.parse(body.toString("utf8"));
+      record({ event: "ask", thread: decodeURIComponent(m[1]), text, conversation: conversation ?? null });
+      if (/ask me/.test(text)) return json(res, 200, { reply: "Who is it for?", needs_input: true, working: false });
       if (/background/.test(text)) return json(res, 200, { reply: "Here is a first look.", files: ["logo.png"], working: true });
       return json(res, 200, { reply: `You said: ${text}`, files: [], working: false });
     }
