@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import {
   LAYER_ADAPTER_BIN, LAYER_ADAPTER_MODULES, TENANT_READY_LINE, adapterDockerfile, buildConfig, envFor, install, platformSettings, readAnswers, readInstruction,
-  readLayer, resourcesFor, restart, retire, tenantBaseImage, tenantFile, tenantSettings, tryPlacement,
+  meshStage, readLayer, resourcesFor, restart, retire, tenantBaseImage, tenantFile, tenantSettings, tryPlacement,
   HARNESS_DOCKERFILE, harnessDockerfile, harnessImage,
 } from "../service.mjs";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -388,6 +388,24 @@ test("every try setting reaches the deployment manager through the host's tenant
     const placed = tryPlacement(tenantSettings(tenantFile(f)));
     assert.deepEqual(placed?.try_adapter, { node: "node:22-bookworm-slim", url: TARBALL, sha256: SHA });
     assert.equal(placed?.builder, TRY_ENV.DM_TENANT_TRY_BUILDER);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a try's adapter may be an image in the tries registry, pinned by digest, in place of the tarball", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dm-tenant-"));
+  try {
+    const f = join(dir, "deploymgr-tenant.json");
+    const image = `${TRY_ENV.DM_TENANT_TRY_REGISTRY}/mesh-adapter@sha256:${"a".repeat(64)}`;
+    writeFileSync(f, JSON.stringify({ ...TRY_ENV, DM_TENANT_TRY_ADAPTER_IMAGE: image }));
+    const placed = tryPlacement(tenantSettings(tenantFile(f)));
+    assert.equal(placed?.try_adapter, image);
+    assert.deepEqual(meshStage(placed.try_adapter), [`FROM ${image} AS mesh`]);
+    for (const bad of [`elsewhere.example/x/mesh-adapter@sha256:${"a".repeat(64)}`, `${TRY_ENV.DM_TENANT_TRY_REGISTRY}/mesh-adapter:latest`]) {
+      writeFileSync(f, JSON.stringify({ ...TRY_ENV, DM_TENANT_TRY_ADAPTER_IMAGE: bad }));
+      assert.throws(() => tryPlacement(tenantSettings(tenantFile(f))), /DM_TENANT_TRY_ADAPTER_IMAGE must be an image in the tries registry/);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
