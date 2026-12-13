@@ -195,6 +195,12 @@ export function tenantSettings(e) {
     try_adapter_url: e.DM_TENANT_TRY_ADAPTER_TARBALL || "",
     try_adapter_sha256: String(e.DM_TENANT_TRY_ADAPTER_DIGEST || "").toLowerCase(),
     try_node_image: e.DM_TENANT_TRY_NODE_IMAGE || "node:22-bookworm-slim",
+    // Or the mesh adapter as an image in the tries registry, pinned by its
+    // digest, in place of the tarball: Node's image with a build of the
+    // adapter installed (npm install -g), the way a host that may not take a
+    // public release (dev, ahead of one) gives its tries a build of its own.
+    // The tarball still has to be valid; this wins when it is set.
+    try_adapter_image: e.DM_TENANT_TRY_ADAPTER_IMAGE || "",
     // What the tenant network lets a tenant agent reach, as the deployment
     // record's `egress` states it (Common Agent 8.3). See tenantEgress.
     egress: tenantEgress(e.DM_TENANT_EGRESS),
@@ -897,9 +903,13 @@ export function tryPlacement(t) {
   if (!REGISTRY_RE.test(String(t.try_registry ?? ""))) stop("validate", "DM_TENANT_TRY_REGISTRY must say where a try's image is kept");
   if (!TRY_TARBALL_RE.test(String(t.try_adapter_url ?? ""))) stop("validate", "DM_TENANT_TRY_ADAPTER_TARBALL must be a mesh adapter release tarball in the public release bucket");
   if (!/^[0-9a-f]{64}$/.test(String(t.try_adapter_sha256 ?? ""))) stop("validate", "DM_TENANT_TRY_ADAPTER_DIGEST must be the tarball's sha256");
+  const image = String(t.try_adapter_image ?? "");
+  if (image && !(image.startsWith(`${t.try_registry}/`) && /^[^\s@]+@sha256:[0-9a-f]{64}$/.test(image))) {
+    stop("validate", "DM_TENANT_TRY_ADAPTER_IMAGE must be an image in the tries registry (DM_TENANT_TRY_REGISTRY), pinned by its sha256 digest");
+  }
   return {
     builder: t.try_builder, registry: t.try_registry, worker_pool: null,
-    try_adapter: { node: t.try_node_image || WAKE_NODE_IMAGE, url: t.try_adapter_url, sha256: t.try_adapter_sha256 },
+    try_adapter: image || { node: t.try_node_image || WAKE_NODE_IMAGE, url: t.try_adapter_url, sha256: t.try_adapter_sha256 },
   };
 }
 
