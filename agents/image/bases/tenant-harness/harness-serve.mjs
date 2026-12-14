@@ -7,34 +7,50 @@
 // to the agent's own server over HTTP (http-agent.mjs). A plugin has no
 // server: it is skills, commands and MCP servers that a person's own tool
 // runs. So the harness image it is tried in carries this one, which takes a
-// message over HTTP, runs the harness once on it (the contract's one message
-// in, one delivery out) and answers with what the work delivered.
+// message over HTTP, hands it to the harness and answers with what the work
+// delivered.
 //
 //   GET  /health            200 when it can take a message
-//   POST /message {text, conversation?}
-//                           runs the harness once; answers {reply, files}, and
+//   POST /message {text, conversation?, session?}
+//                           one turn; answers {reply, files}, and
 //                           needs_input: true when the turn ended with a question
 //
-// The harness is the program the base names in AGENT_HARNESS_BIN (opencode's
-// wrapper, or the Claude Agent SDK's runner), called with the framed prompt as
-// its one argument, in a job folder of its own. What it files in the job
-// folder is the delivery; what it printed is used only when it filed nothing,
-// and each harness prints only the work's final words for that: the text
-// after its last tool call, never its working notes before or between tool
-// calls (the opencode wrapper through opencode-answer.mjs, the Claude Agent
-// SDK's runner through its finalWords).
+// A LIVE HARNESS, ONE SESSION PER CONVERSATION (since 2026-12-14). This server
+// starts the harness once, when it starts (the agent woke), and keeps it for
+// as long as it runs: opencode as `opencode serve` (opencode-live.mjs), the
+// Claude Agent SDK as one streaming-input session per conversation with a
+// spare started ahead (claude-agent-sdk-run.mjs startLive). The image names
+// the module in HARNESS_LIVE. Each conversation, named by `session` (the
+// host's key for the conversation: the sender and the A2A context), gets its
+// own harness session, and each message that continues it goes into that
+// session, which already holds what was said. A message whose conversation
+// the session has not followed turn for turn (the first after a wake, one
+// with no key, a process step) gets a new session, given the conversation so
+// far as before. Sessions are in memory only. When the live harness cannot be
+// started, each message runs the harness once instead, as before
+// (AGENT_HARNESS_BIN: opencode's wrapper or the SDK's runner, with the framed
+// prompt as its one argument).
+//
+// Each message has a job folder of its own. What the work files there is the
+// delivery; otherwise its final words are: the text after its last tool call,
+// never its working notes before or between tool calls (opencode-live.mjs
+// finalWordsOf, the SDK's finalWords; one-shot, opencode-answer.mjs).
 //
 //   needs: node >= 22, AGENT_HARNESS_BIN, AGENT_PACKAGE (the plugin, read only)
 //   environment: HARNESS_PORT (default 8085; the tenant host has 8080 and the model door 8790), HARNESS_LABEL, AGENT_JOB_SECONDS
 //     (default 900), HARNESS_CHAT=1 for an agent a person chats with (see
-//     skillsAsInstructions below), and whatever the adapter gave the server: the model door
-//     (ANTHROPIC_BASE_URL) and, once the person connected something, the
-//     egress door as HTTPS_PROXY with the keys' settings.
+//     skillsAsInstructions below), HARNESS_LIVE (the live harness's module;
+//     unset or 0 runs each message once), HARNESS_LIVE_SESSIONS (default 4,
+//     the most conversations kept live at once; the least recently used idle
+//     one is closed for a new one), and whatever the adapter gave the server:
+//     the model door (ANTHROPIC_BASE_URL) and, once the person connected
+//     something, the egress door as HTTPS_PROXY with the keys' settings.
 import { spawn } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
 import { join, relative } from "node:path";
+import { pathToFileURL } from "node:url";
 
 export const ANSWER_FILE = "answer.md";
 export const OUT_DIR = "out";
@@ -372,17 +388,155 @@ export function runHarness(bin, prompt, env, { timeoutMs, spawnImpl = spawn } = 
   });
 }
 
-/** One message: a job folder, the harness once, the delivery. */
-export async function answerOne(text, env = process.env, { run = runHarness, now = Date.now, conversation = null } = {}) {
+// ── the live harness (docs/harness-contract.md, rule 2) ─────────────────────
+
+/** The prompt of a message that continues a live session: the session already
+ *  holds the agent, its skills and every earlier turn, so it is told only
+ *  where this message's job folder is, how to ask, where its answer goes, and
+ *  the message. */
+export function nextTurnPrompt({ jobDir, text, chat = false }) {
+  const answerLine = chat
+    ? `When you are done, your reply to the person is the words you write last, after your last tool call: only your answer to their new message, in Markdown, as you would say it to them. Not the steps you took or what you checked, and nothing about your earlier replies. Write no answer file. Put any file you make for the person in ${join(jobDir, OUT_DIR)}.`
+    : `When you are done, write your answer for the person to ${join(jobDir, ANSWER_FILE)}: the result itself, in Markdown, not a description of the steps you took. Put any file you make for the person in ${join(jobDir, OUT_DIR)}.`;
+  return [
+    chat
+      ? "The person wrote again, in this same conversation. Answer only their new message, below, as your next turn: what you said before stands, so don't repeat, re-check or comment on it unless they ask."
+      : "A new message in this same conversation. Answer it as the next turn: keep to what was asked and answered, and when it asks for a change to something made earlier, change that rather than starting again.",
+    "",
+    `This message's folder is ${jobDir}: work there and in /tmp, and nowhere else.`,
+    "",
+    ...conversationWords(jobDir, 0),
+    answerLine,
+    "",
+    chat ? "The person's new message:" : "The request:",
+    text,
+  ].join("\n");
+}
+
+/** Where everything of this server lives: the jobs, the harness's home and the plugin's data. */
+function places(env) {
+  const root = env.HARNESS_JOBS || "/tmp/harness";
+  return { root, jobs: join(root, "jobs"), home: join(root, "home"), data: join(root, "plugin-data") };
+}
+
+/** The environment every run of the harness shares, live or once. */
+function harnessEnv(env, p, instructionsFile) {
+  const pkg = env.AGENT_PACKAGE || "/opt/agent/plugin";
+  const seconds = Math.max(60, Math.min(3000, Number(env.AGENT_JOB_SECONDS) || 900));
+  return {
+    ...env,
+    AGENT_HOME: p.home, HOME: p.home, PLUGIN_ROOT: pkg, PLUGIN_DATA: p.data, AGENT_JOB_SECONDS: String(seconds - 15),
+    ...(instructionsFile ? { HARNESS_INSTRUCTIONS_FILE: instructionsFile } : {}),
+    // opencode reaches the model door as a gateway provider (opencode-config.mjs
+    // gatewayProvider), at the address the adapter named for the door.
+    ...(env.MODEL_PROTOCOL && !env.MODEL_ENDPOINT && env.ANTHROPIC_BASE_URL ? { MODEL_ENDPOINT: env.ANTHROPIC_BASE_URL } : {}),
+  };
+}
+
+/** A chat agent's starting instructions, written beside the jobs; the file, or null. */
+function writeInstructions(env, p) {
+  if (env.HARNESS_CHAT !== "1") return null;
+  const instructions = skillsAsInstructions(env.AGENT_PACKAGE || "/opt/agent/plugin");
+  if (!instructions) return null;
+  const file = join(p.root, INSTRUCTIONS_FILE);
+  writeFileSync(file, instructions);
+  return file;
+}
+
+const say = (severity, message) => process.stdout.write(`${JSON.stringify({ severity, message: `[harness-serve] ${message}` })}\n`);
+
+/**
+ * The live harness and its sessions, made once per process and kept for as
+ * long as it runs. `start` is the module's startLive. Each conversation, by
+ * its key, has at most one session; `seen` is how many turns of the
+ * conversation the session has followed.
+ */
+export function makeLive({ env, start, max = Number(env.HARNESS_LIVE_SESSIONS) || 4, log = (m) => say("INFO", m) }) {
+  const p = places(env);
+  for (const d of [p.jobs, p.home, p.data]) mkdirSync(d, { recursive: true });
+  const instructions = writeInstructions(env, p);
+  // The grant covers every job folder of this server: its root stands in for
+  // one job folder, since the harness outlives every message.
+  const liveEnv = { ...harnessEnv(env, p, instructions), MESH_JOB_DIR: p.jobs };
+  const began = Date.now();
+  const ready = Promise.resolve().then(() => start(liveEnv, { log }));
+  const conversations = new Map();
+  const stats = { starts: 1, sessions: 0, harness: null, startedMs: null, failed: null };
+  ready.then((h) => { stats.harness = h.harness; stats.startedMs = Date.now() - began; log(`the live harness (${h.harness}) started in ${stats.startedMs} ms`); },
+    (e) => { stats.failed = String(e?.message ?? e); log(`the live harness could not be started, so each message runs the harness once: ${stats.failed}`); });
+  const evict = () => {
+    const idle = [...conversations.entries()].filter(([, c]) => !c.busy).sort((a, b) => a[1].used - b[1].used);
+    while (conversations.size >= max && idle.length) {
+      const [k, c] = idle.shift();
+      conversations.delete(k);
+      void c.session.close().catch(() => {});
+    }
+  };
+  return {
+    stats,
+    ready,
+    /**
+     * One turn in the live harness: into the conversation's session when it
+     * has followed every earlier turn, else into a new one given `seed` (the
+     * whole framed prompt). Resolves the harness's outcome, with `continued`
+     * saying which.
+     */
+    async turn({ key, turns, seed, next, timeoutMs }) {
+      const h = await ready;
+      if (h.alive && !h.alive()) throw new Error("the live harness stopped");
+      const had = key ? conversations.get(key) : null;
+      if (had?.busy) await had.busy.catch(() => {});
+      const c = key ? conversations.get(key) : null;
+      const continued = !!c && turns > 0 && c.seen === turns;
+      let session = continued ? c.session : null;
+      if (!continued) {
+        if (c) { conversations.delete(key); void c.session.close().catch(() => {}); }
+        evict();
+        session = await h.open({ title: "conversation" });
+        stats.sessions += 1;
+      }
+      const entry = key ? { session, seen: turns, used: Date.now(), busy: null } : null;
+      if (entry) conversations.set(key, entry);
+      const run = session.send(continued ? next : seed, { timeoutMs });
+      if (entry) entry.busy = run;
+      let r;
+      try { r = await run; } finally { if (entry) entry.busy = null; }
+      if (!entry) void session.close().catch(() => {});
+      else if (r.ok) { entry.seen = turns + 2; entry.used = Date.now(); }
+      else { conversations.delete(key); void session.close().catch(() => {}); }
+      return { ...r, continued };
+    },
+    live: () => conversations.size,
+    /** Close every session and stop the harness. */
+    async stop() {
+      for (const c of conversations.values()) void c.session.close().catch(() => {});
+      conversations.clear();
+      try { (await ready).stop(); } catch { /* never started */ }
+    },
+  };
+}
+
+let shared = null;
+/** This process's live harness: started the first time it is asked for, from
+ *  the module the image names in HARNESS_LIVE; null when it names none. */
+export function liveHarness(env = process.env) {
+  if (shared !== null) return shared || null;
+  const mod = String(env.HARNESS_LIVE ?? "").trim();
+  if (!mod || mod === "0") { shared = false; return null; }
+  shared = makeLive({ env, start: async (e, o) => (await import(pathToFileURL(mod).href)).startLive(e, o) });
+  return shared;
+}
+
+/** One message: a job folder, a turn in the live harness (or the harness run
+ *  once), the delivery. `key` names the conversation (the body's session). */
+export async function answerOne(text, env = process.env, { run = runHarness, now = Date.now, conversation = null, key = null, live = liveHarness(env) } = {}) {
   const pkg = env.AGENT_PACKAGE || "/opt/agent/plugin";
   const bin = env.AGENT_HARNESS_BIN || "";
   if (!bin || !existsSync(bin)) return { status: 500, body: { error: `the harness is not in this image (AGENT_HARNESS_BIN names ${bin || "nothing"})` } };
   const id = `${now().toString(36)}-${randomBytes(3).toString("hex")}`;
-  const root = env.HARNESS_JOBS || "/tmp/harness";
-  const jobDir = join(root, "jobs", id);
-  const home = join(root, "home");
-  const data = join(root, "plugin-data");
-  for (const d of [jobDir, join(jobDir, OUT_DIR), home, data]) mkdirSync(d, { recursive: true });
+  const p = places(env);
+  const jobDir = join(p.jobs, id);
+  for (const d of [jobDir, join(jobDir, OUT_DIR), p.home, p.data]) mkdirSync(d, { recursive: true });
   const seconds = Math.max(60, Math.min(3000, Number(env.AGENT_JOB_SECONDS) || 900));
   // The conversation so far, when this message continues one: checked, its
   // earlier files copied in, and written where the prompt says.
@@ -394,37 +548,48 @@ export async function answerOne(text, env = process.env, { run = runHarness, now
     turns = placeConversation(jobDir, checked.conversation, new Map(), FS);
     checkedConversation = checked.conversation;
   }
-  // A chat agent (HARNESS_CHAT=1): its skills as its starting instructions,
-  // written beside the jobs on every turn (a few KiB), and the conversation
-  // in the prompt.
-  let chat = null;
-  let instructionsFile = null;
-  if (env.HARNESS_CHAT === "1") {
-    const instructions = skillsAsInstructions(pkg);
-    if (instructions) {
-      instructionsFile = join(root, INSTRUCTIONS_FILE);
-      writeFileSync(instructionsFile, instructions);
-    }
-    chat = { instructions: !!instructions, conversation: conversationInline(jobDir, checkedConversation) };
-  }
-  const prompt = framedPrompt({ label: env.HARNESS_LABEL || "", pkg, jobDir, text, skills: skillsOf(pkg), turns, chat });
-  const childEnv = {
-    ...env,
-    MESH_JOB_DIR: jobDir, MESH_JOB_OUT: join(jobDir, OUT_DIR), AGENT_HOME: home, HOME: home,
-    PLUGIN_ROOT: pkg, PLUGIN_DATA: data, AGENT_JOB_SECONDS: String(seconds - 15),
-    ...(turns ? { MESH_CONVERSATION_FILE: join(jobDir, CONVERSATION_FILE) } : {}),
-    ...(instructionsFile ? { HARNESS_INSTRUCTIONS_FILE: instructionsFile } : {}),
-    // opencode reaches the model door as a gateway provider (opencode-config.mjs
-    // gatewayProvider), at the address the adapter named for the door.
-    ...(env.MODEL_PROTOCOL && !env.MODEL_ENDPOINT && env.ANTHROPIC_BASE_URL ? { MODEL_ENDPOINT: env.ANTHROPIC_BASE_URL } : {}),
-  };
+  // A chat agent (HARNESS_CHAT=1): its skills as its starting instructions
+  // and the conversation in the prompt.
+  const isChat = env.HARNESS_CHAT === "1";
+  const chatOf = (instructions) => (isChat ? { instructions, conversation: conversationInline(jobDir, checkedConversation) } : null);
   const began = now();
-  const r = await run(bin, prompt, childEnv, { timeoutMs: seconds * 1000 });
-  // Where a turn's time went, one line per turn in the container's log: the
-  // harness's own "timing:" lines (the opencode wrapper says when opencode's
-  // first step began and how many steps and tool calls it took).
-  const timing = String(r.stderr ?? "").split(/\r?\n/).filter((l) => l.startsWith("timing: ")).map((l) => l.slice(8)).join("; ");
-  process.stdout.write(`${JSON.stringify({ severity: "INFO", message: `[harness-serve] a turn took ${now() - began} ms in the harness (exit ${r.code})${chat ? ", as a chat" : ""}${timing ? `; ${timing}` : ""}` })}\n`);
+  let r;
+  let how = "";
+  const h = live ? await live.ready.then(() => live, () => null) : null;
+  let t = null;
+  if (h) {
+    const chat = chatOf(isChat && !!skillsAsInstructions(pkg));
+    const seed = framedPrompt({ label: env.HARNESS_LABEL || "", pkg, jobDir, text, skills: skillsOf(pkg), turns, chat });
+    const next = nextTurnPrompt({ jobDir, text, chat: isChat });
+    try {
+      t = await h.turn({ key: typeof key === "string" && key ? key : null, turns, seed, next, timeoutMs: (seconds - 15) * 1000 });
+    } catch (e) {
+      // The live harness itself failed (it stopped, or made no session): this message runs the harness once.
+      say("ERROR", `the live harness failed (${String(e?.message ?? e).slice(0, 500)}); this message runs the harness once`);
+    }
+  }
+  if (t) {
+    how = `, live (${t.continued ? "its conversation's session" : "a new session"})`;
+    const timing = `${t.firstStepMs !== null && t.firstStepMs !== undefined ? `first step began ${t.firstStepMs} ms in; ` : ""}${t.steps} step${t.steps === 1 ? "" : "s"}, ${t.tools?.length ? `tool calls: ${t.tools.join(", ")}` : "no tool calls"}`;
+    r = { code: t.ok ? 0 : 3, stdout: t.text, stderr: t.errors.join("\n"), timing };
+  } else {
+    // Run once: the instructions written on every turn (a few KiB).
+    const instructionsFile = writeInstructions(env, p);
+    const chat = chatOf(!!instructionsFile);
+    const prompt = framedPrompt({ label: env.HARNESS_LABEL || "", pkg, jobDir, text, skills: skillsOf(pkg), turns, chat });
+    const childEnv = {
+      ...harnessEnv(env, p, instructionsFile),
+      MESH_JOB_DIR: jobDir, MESH_JOB_OUT: join(jobDir, OUT_DIR),
+      ...(turns ? { MESH_CONVERSATION_FILE: join(jobDir, CONVERSATION_FILE) } : {}),
+    };
+    const once = await run(bin, prompt, childEnv, { timeoutMs: seconds * 1000 });
+    // The harness's own "timing:" lines (the opencode wrapper says when
+    // opencode's first step began and how many steps and tool calls it took).
+    r = { ...once, timing: String(once.stderr ?? "").split(/\r?\n/).filter((l) => l.startsWith("timing: ")).map((l) => l.slice(8)).join("; ") };
+    how = ", run once";
+  }
+  // Where a turn's time went, one line per turn in the container's log.
+  say("INFO", `a turn took ${now() - began} ms in the harness (exit ${r.code})${how}${isChat ? ", as a chat" : ""}${r.timing ? `; ${r.timing}` : ""}`);
   const answerPath = join(jobDir, ANSWER_FILE);
   const filed = existsSync(answerPath) ? readFileSync(answerPath, "utf8").trim() : "";
   const printed = String(r.stdout ?? "").trim();
@@ -436,7 +601,7 @@ export async function answerOne(text, env = process.env, { run = runHarness, now
   }
   const reply = (filed || printed).slice(0, MAX_REPLY);
   if (r.code !== 0 && !filed) {
-    process.stderr.write(`${JSON.stringify({ severity: "ERROR", message: `[harness-serve] the harness exited ${r.code}: ${String(r.stderr).slice(-2000)}` })}\n`);
+    say("ERROR", `the harness ended without an answer (exit ${r.code}): ${String(r.stderr).slice(-2000)}`);
     return { status: 502, body: { error: reply || `The harness stopped without an answer (exit ${r.code}).` } };
   }
   return { status: 200, body: { reply: reply || "The work finished and wrote no answer.", files: filesIn(jobDir) } };
@@ -445,24 +610,28 @@ export async function answerOne(text, env = process.env, { run = runHarness, now
 export function serve(env = process.env) {
   const port = Number(env.HARNESS_PORT || 8085);
   let busy = 0;
+  // The live harness starts now, as the agent wakes, not with the first message.
+  const live = liveHarness(env);
   const server = createServer((req, res) => {
     const send = (status, body) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
-    if (req.method === "GET" && req.url === "/health") return send(200, { ok: true, busy });
+    if (req.method === "GET" && req.url === "/health") return send(200, { ok: true, busy, ...(live ? { live: { harness: live.stats.harness, started_ms: live.stats.startedMs, failed: live.stats.failed, sessions: live.live() } } : {}) });
     if (req.method !== "POST" || req.url !== "/message") return send(404, { error: "GET /health or POST /message" });
     let raw = "";
     req.on("data", (d) => { raw += d; if (raw.length > MAX_BODY) req.destroy(); });
     req.on("end", async () => {
       let text = "";
       let conversation = null;
+      let key = null;
       try {
         const b = JSON.parse(raw);
         text = String(b.text ?? "").trim();
         conversation = b.conversation ?? null;
+        key = typeof b.session === "string" && b.session.trim() ? b.session.trim().slice(0, 512) : null;
       } catch { return send(400, { error: "the body is JSON with text" }); }
       if (!text) return send(400, { error: "the message has no words" });
       busy += 1;
       try {
-        const a = await answerOne(text, env, { conversation });
+        const a = await answerOne(text, env, { conversation, key, live });
         send(a.status, a.body);
       } catch (e) {
         send(500, { error: `the harness could not be run: ${e.message}` });

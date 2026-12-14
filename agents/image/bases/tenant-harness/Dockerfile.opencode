@@ -7,7 +7,8 @@
 #   gcloud builds submit --config tenant-harness/cloudbuild.yaml --project <tenant project> .
 #
 # It is node and opencode, the wrapper, harness-serve (the server a try's
-# adapter hands each message to) and the contract check. No key, no model and
+# adapter hands each message to), the live harness harness-serve keeps while
+# the agent is awake (opencode-live.mjs) and the contract check. No key, no model and
 # no address: the model door arrives as ANTHROPIC_BASE_URL from the adapter.
 # The deployment manager builds a try on it: the plugin's own files at
 # Inspect's commit under /opt/agent/plugin, and the mcp.json the platform wrote.
@@ -34,6 +35,10 @@ COPY agentmesh-harness/harness /opt/harness/bin/harness
 COPY agentmesh-harness/opencode-config.mjs /opt/harness/bin/opencode-config.mjs
 COPY agentmesh-harness/opencode-answer.mjs /opt/harness/bin/opencode-answer.mjs
 COPY tenant-harness/harness-serve.mjs /opt/harness/bin/harness-serve.mjs
+# The live harness: one `opencode serve` while the agent is awake, one session
+# per conversation (harness-serve.mjs HARNESS_LIVE). Beside opencode-config.mjs,
+# which it imports.
+COPY tenant-harness/opencode-live.mjs /opt/harness/bin/opencode-live.mjs
 # The contract check and its fixture plugin (a test, so the address check leaves it out).
 COPY tenant-harness/test /opt/harness/check
 RUN chmod 0755 /opt/harness/bin/harness && mkdir -p /opt/agent/plugin
@@ -54,6 +59,7 @@ ENV AGENT_HARNESS=opencode \
     MODEL_OUTPUT_TOKENS=16000 \
     HARNESS_READS_MCP_JSON=1 \
     HARNESS_PORT=8085 \
+    HARNESS_LIVE=/opt/harness/bin/opencode-live.mjs \
     XDG_CONFIG_HOME=/opt/harness/config \
     OPENCODE_DISABLE_AUTOUPDATE=1 \
     OPENCODE_DISABLE_DEFAULT_PLUGINS=1 \

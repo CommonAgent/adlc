@@ -8,7 +8,9 @@
 # It is node, the SDK (pinned; npm checks the tarball against the registry's
 # digest), the runner that meets the contract, harness-serve and the contract
 # check. No key, no model and no address: the model door arrives as
-# ANTHROPIC_BASE_URL from the adapter.
+# ANTHROPIC_BASE_URL from the adapter. harness-serve keeps the SDK live while
+# the agent is awake, one streaming-input session per conversation
+# (HARNESS_LIVE: claude-agent-sdk-run.mjs startLive).
 FROM node:22-bookworm-slim
 
 ARG CLAUDE_AGENT_SDK_VERSION=0.3.323
@@ -28,6 +30,7 @@ ENV AGENT_HARNESS=claude-agent-sdk \
     AGENT_PACKAGE=/opt/agent/plugin \
     HARNESS_MODEL=house-stack \
     HARNESS_MAX_OUTPUT_TOKENS=16000 \
-    HARNESS_PORT=8085
+    HARNESS_PORT=8085 \
+    HARNESS_LIVE=/opt/harness/bin/claude-agent-sdk-run.mjs
 
 CMD ["node", "/opt/harness/bin/harness-serve.mjs"]

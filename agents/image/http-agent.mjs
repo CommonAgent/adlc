@@ -149,7 +149,8 @@ export function readAnswers(text) {
   if (!FIELD_RE.test(String(a.reply ?? ""))) refuse("answers.json names no field for the reply.");
   // The conversation so far goes in the ask's body under this field, and the
   // answer says it is a question (needs input) under that one; both optional.
-  for (const k of ["conversation", "asks"]) if (a[k] !== undefined && a[k] !== null && !FIELD_RE.test(String(a[k]))) refuse(`answers.json names ${k} as something that is not a field name.`);
+  // The conversation's key goes under `session` (optional), for a server that keeps a live session per conversation.
+  for (const k of ["conversation", "asks", "session"]) if (a[k] !== undefined && a[k] !== null && !FIELD_RE.test(String(a[k]))) refuse(`answers.json names ${k} as something that is not a field name.`);
   return a;
 }
 
@@ -371,6 +372,16 @@ export function fillBody(body, values) {
 export function threadOf(entry) {
   const raw = String(entry?.task_id || entry?.id || "job");
   return raw.replace(/[^A-Za-z0-9_.-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 128) || "job";
+}
+
+/** The host's key for the conversation a message belongs to: the
+ *  supervisor's thread key (MESH_THREAD_KEY: the sender and the A2A context,
+ *  `peer:<from>|ctx:<context>`), or the same made from the message; "" when
+ *  the message names no conversation. */
+export function conversationKey(env, entry) {
+  const k = String(env?.MESH_THREAD_KEY ?? "").trim();
+  if (k) return k.slice(0, 512);
+  return entry?.context_id && entry?.from ? `peer:${entry.from}|ctx:${entry.context_id}`.slice(0, 512) : "";
 }
 
 /** A user's home folder from /etc/passwd, as Docker gives HOME to an image
@@ -722,6 +733,9 @@ export async function answerOne(env = process.env, { pollMs = POLL_MS, startWait
         body: JSON.stringify({
           ...fillBody(answers.ask.body ?? { text: "{text}" }, { text }),
           ...(answers.conversation && took.turns ? { [answers.conversation]: JSON.parse(readFileSync(join(where.jobDir, CONVERSATION_FILE), "utf8")) } : {}),
+          // Which conversation this is, for a server that keeps one live session per conversation (harness-serve.mjs):
+          // the host's key for it, the sender and the A2A context together, so no sender can name another's.
+          ...(answers.session && conversationKey(env, entry) ? { [answers.session]: conversationKey(env, entry) } : {}),
         }), timeoutMs: Math.max(1000, deadline - now()),
       });
     } catch (err) {
@@ -830,9 +844,40 @@ export async function answerOne(env = process.env, { pollMs = POLL_MS, startWait
   return { ...outcome, reply: words };
 }
 
+/**
+ * Start the agent's own server without a message, and exit (`--warm`). The
+ * tenant host runs this when the agent wakes, beside the adapter starting, so
+ * a server that is slow to start (a harness that starts itself once and keeps
+ * a live session per conversation: harness-serve.mjs) is up, or on its way,
+ * before the first message reaches it. The same server, environment and token
+ * a message would start it with; a server already up is left as it is.
+ */
+export async function warm(env = process.env, { spawnImpl = spawn, passwd = null, startWaitMs = START_WAIT_MS } = {}) {
+  const agentDir = env.AGENT_DIR || "/opt/agent";
+  const answersFile = join(agentDir, "answers.json");
+  const commandFile = join(agentDir, "command.json");
+  if (!existsSync(answersFile) || !existsSync(commandFile)) refuse(`there is no answers.json or command.json in ${agentDir}, so there is no server to start.`);
+  const answers = readAnswers(readFileSync(answersFile, "utf8"));
+  const command = readCommand(readFileSync(commandFile, "utf8"));
+  const stateDir = join(env.AGENT_DIRECTORY_WORK || "/var/agent-state/work", "http-agent");
+  const token = ensureToken(stateDir);
+  const model = Object.fromEntries(MODEL_VARS.map((k) => [k, env[k]]));
+  let home = null;
+  try { home = homeOf(process.getuid?.() ?? -1, passwd ?? readFileSync("/etc/passwd", "utf8")); } catch { /* no passwd: Docker's HOME is / */ }
+  return ensureServer({ answers, command, token, stateDir, model, home, deadline: Date.now() + startWaitMs, spawnImpl, startWaitMs, connect: connectOf(env) });
+}
+
 export const exitCodeOf = (status) => (status === "answered" || status === "needs_input" ? 0 : status === "stopped" ? 4 : 3);
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href && process.argv[2] === "--warm") {
+  warm(process.env).then((r) => {
+    process.stdout.write(`${JSON.stringify({ severity: "INFO", message: `[http-agent] warm: the agent's own server ${r.started ? "started" : "was already up"}`, component: "http-agent" })}\n`);
+    process.exit(0);
+  }, (err) => {
+    errorLine(`warm: the agent's own server could not be started ahead of its first message: ${String(err?.message ?? err).slice(0, 400)}`, "warm");
+    process.exit(3);
+  });
+} else if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   answerOne(process.env).then((r) => {
     process.stdout.write(r.reply.endsWith("\n") ? r.reply : `${r.reply}\n`);
     process.exit(exitCodeOf(r.status));

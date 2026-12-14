@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
 import {
-  MODEL_URL, PLACEHOLDER_KEY, actsForRecord, bindDescriptor, bindingRecord, gatewayKey, canonical, directoryVar, doorAnswer, handBackToAdapter, localExecution, meshUrlOf,
+  MODEL_URL, PLACEHOLDER_KEY, warmWork, actsForRecord, bindDescriptor, bindingRecord, gatewayKey, canonical, directoryVar, doorAnswer, handBackToAdapter, localExecution, meshUrlOf,
   modelDoor, readBundle, readTenantFile, relayRequestOf, rosterRow, workEnv,
   activityOf, busyOf, runSession, sessionEnd, wakeCaller, wakeServer, wakeWindows,
   ADAPTER_BIN, ADAPTER_MODULES, adapterPlaces, credentialText, draftPathOf, relayUpdates, resolveWorkUser, settleImage, usersToAdd, workUserOf,
@@ -576,4 +576,19 @@ test("the draft Descriptor is read where the platform put it: the layer's AGENT_
   const bare = readTenantFile("{}");
   assert.equal(draftPathOf(bare, { AGENT_HOME: "/home/agent", AGENT_PACKAGE: "p" }, (p) => p.endsWith("agent-descriptor.json")), join("/", "home", "agent", "p", "agent-descriptor.json"));
   assert.equal(draftPathOf(bare, { AGENT_HOME: "/home/agent", AGENT_PACKAGE: "p" }, () => false), join("/", "home", "agent", "p", "descriptor.json"));
+});
+
+test("as the agent wakes, an outside agent's own server is started with --warm, as the work's user and environment; other work starts nothing", () => {
+  const dir = tmp("warm-");
+  const calls = [];
+  const spawnImpl = (cmd, args, opts) => { calls.push({ cmd, args, opts }); return { on() {} }; };
+  const tenant = readTenantFile("{}");
+  assert.equal(warmWork({ entrypoint: "/opt/agent/entrypoint.mjs", baseEnv: { AGENTMESH_CREDENTIALS_JSON: "{never}", TENANT_WAKER: "w", KEEP: "yes" }, tenant, agentDir: dir, cwd: dir, spawnImpl }), null, "no answers.json: no server to start");
+  writeFileSync(join(dir, "answers.json"), "{}");
+  assert.ok(warmWork({ entrypoint: "/opt/agent/entrypoint.mjs", baseEnv: { AGENTMESH_CREDENTIALS_JSON: "{never}", TENANT_WAKER: "w", KEEP: "yes" }, tenant, agentDir: dir, cwd: dir, spawnImpl }));
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].args, ["/opt/agent/entrypoint.mjs", "--warm"]);
+  assert.equal(calls[0].opts.env.KEEP, "yes");
+  assert.equal(calls[0].opts.env.ANTHROPIC_BASE_URL, MODEL_URL);
+  assert.ok(!("AGENTMESH_CREDENTIALS_JSON" in calls[0].opts.env) && !("TENANT_WAKER" in calls[0].opts.env), "never the key or the host's settings");
 });

@@ -42,8 +42,8 @@ createServer((req, res) => {
     if (req.headers.authorization !== `Bearer ${token}`) { record({ event: "refused", path: url.pathname }); return json(res, 401, { detail: "unauthorized" }); }
     let m;
     if (req.method === "POST" && (m = /^\/threads\/([^/]+)\/messages$/.exec(url.pathname))) {
-      const { text, conversation } = JSON.parse(body.toString("utf8"));
-      record({ event: "ask", thread: decodeURIComponent(m[1]), text, conversation: conversation ?? null });
+      const { text, conversation, session } = JSON.parse(body.toString("utf8"));
+      record({ event: "ask", thread: decodeURIComponent(m[1]), text, conversation: conversation ?? null, session: session ?? null });
       if (/ask me/.test(text)) return json(res, 200, { reply: "Who is it for?", needs_input: true, working: false });
       if (/background/.test(text)) return json(res, 200, { reply: "Here is a first look.", files: ["logo.png"], working: true });
       return json(res, 200, { reply: `You said: ${text}`, files: [], working: false });
