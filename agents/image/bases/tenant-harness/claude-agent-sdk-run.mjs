@@ -22,8 +22,9 @@
 //   environment: ANTHROPIC_BASE_URL, AGENT_PACKAGE, MESH_JOB_DIR, AGENT_HOME,
 //     PLUGIN_DATA, AGENT_DIRECTORY_<NAME>, AGENT_JOB_SECONDS, HARNESS_MODEL
 //     (the name the door is asked for; it puts the House Stack model in),
-//     HARNESS_MAX_TURNS, and MCP_<NAME>_TOKEN for a remote server the person
-//     connected.
+//     HARNESS_MAX_TURNS, HARNESS_INSTRUCTIONS_FILE (a chat agent's skills,
+//     whole, as its system prompt), and MCP_<NAME>_TOKEN for a remote server
+//     the person connected.
 //   exit: 0 answered, 3 no answer.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -81,12 +82,24 @@ export function grantedDirs(env = process.env) {
   return [...new Set(dirs.filter(Boolean))];
 }
 
+/** A chat agent's starting instructions (harness-serve.mjs, HARNESS_CHAT):
+ *  its skills, whole, as the system prompt, so no turn reads a skill with a
+ *  tool call. The SDK's own system prompt is empty unless one is given, so
+ *  this adds to nothing; null when there is none. */
+export function instructionsFrom(env = process.env, read = (f) => readFileSync(f, "utf8")) {
+  const file = String(env.HARNESS_INSTRUCTIONS_FILE ?? "").trim();
+  if (!file) return null;
+  try { return read(file).trim() || null; } catch { return null; }
+}
+
 /** The options for query(), from the environment. Pure, for the check. */
 export function optionsFor(env = process.env) {
   const pkg = env.AGENT_PACKAGE || "/opt/agent/plugin";
   const servers = mcpServersFrom(pkg, env);
   const isClaudePlugin = existsSync(join(pkg, ".claude-plugin", "plugin.json"));
+  const instructions = instructionsFrom(env);
   return {
+    ...(instructions ? { systemPrompt: instructions } : {}),
     cwd: env.AGENT_HOME || process.cwd(),
     model: env.HARNESS_MODEL || "house-stack",
     maxTurns: Math.max(1, Number(env.HARNESS_MAX_TURNS) || 60),

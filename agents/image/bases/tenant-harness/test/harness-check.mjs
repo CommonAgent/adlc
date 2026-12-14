@@ -11,7 +11,9 @@
 // answerOne, on the fixture plugin beside this file, four times (a first
 // message, a continuing one with the conversation so far, one the harness
 // must answer with a question, and one it answers in its own words after a
-// tool call, filing nothing), and checks the four parts:
+// tool call, filing nothing), and a fifth time as a chat agent
+// (HARNESS_CHAT=1: its skill in its starting instructions, the conversation in
+// the request, the answer in words), and checks the four parts:
 //
 //   1. the package: the harness read the fixture's skill (the scripted model
 //      asks it to, with the harness's own read tool, and the word in the
@@ -53,6 +55,8 @@ export const QUESTION = "Which colour do you mean?";
 export const NOTES_MARK = "HARNESS-CHECK-NOTES";
 export const WORKING_NOTE = "I'll start by reading the check skill.";
 export const FINAL_WORDS = "FINAL-WORDS-9b2e";
+/** The message of a turn run as a chat agent (HARNESS_CHAT=1). */
+export const CHAT_MARK = "HARNESS-CHECK-CHAT";
 
 const pathProp = (tool) => Object.keys(tool?.input_schema?.properties ?? {}).find((k) => /path/i.test(k)) ?? null;
 const contentProp = (tool) => Object.keys(tool?.input_schema?.properties ?? {}).find((k) => /^(content|contents|text)$/i.test(k)) ?? null;
@@ -72,6 +76,15 @@ export function scriptedTurn(body) {
   const fileNamed = (re) => re.exec(all)?.[1]?.replace(/[:.,)`]+$/, "") ?? null;
   const answerFile = fileNamed(/(\/\S+\/answer\.md)/);
   const results = (body.messages ?? []).flatMap((m) => (Array.isArray(m.content) ? m.content.filter((b) => b?.type === "tool_result") : []));
+  // A chat agent's turn: its skill is in its starting instructions (the
+  // system prompt) and the conversation so far in the request, so it answers
+  // in words at once, reading nothing and filing nothing.
+  if (all.includes(CHAT_MARK)) {
+    const sys = textOf(body.system);
+    const skill = sys.includes(WORD) ? WORD : "the skill was not in the instructions";
+    const earlier = all.includes(CONVERSATION_WORD) ? CONVERSATION_WORD : "the conversation was not in the request";
+    return { text: `The skill says ${skill}, and earlier you said ${earlier}.` };
+  }
   if (!answerFile) return { text: "There is no answer file named in the request." };
   // A turn that says what it is about to do, reads the skill, then answers in
   // words and files nothing: only the words after the read are the answer.
@@ -184,7 +197,7 @@ export async function check(env = process.env, { answer } = {}) {
     ANTHROPIC_BASE_URL: "http://127.0.0.1:8790", ANTHROPIC_API_KEY: "the-model-door-takes-no-key",
     HTTPS_PROXY: "http://127.0.0.1:8899", HTTP_PROXY: "http://127.0.0.1:8899", NO_PROXY: "127.0.0.1,localhost,::1",
   };
-  let a; let c; let q; let w;
+  let a; let c; let q; let w; let h;
   const conversation = { format: "agentmesh-conversation-v1", context_id: "harness-check", turns: [
     { from: "requester", text: `Remember this word for later: ${CONVERSATION_WORD}`, files: [] },
     { from: "agent", text: "I will remember it.", files: [] },
@@ -194,6 +207,7 @@ export async function check(env = process.env, { answer } = {}) {
     c = await answerOne("What was the word I gave you earlier?", runEnv, { conversation });
     q = await answerOne(`${ASK_MARK}: paint it, but ask me which colour first.`, runEnv);
     w = await answerOne(`${NOTES_MARK}: tell me in words, and write no file.`, runEnv);
+    h = await answerOne(`${CHAT_MARK}: what does the skill say, and what did I say earlier?`, { ...runEnv, HARNESS_CHAT: "1" }, { conversation });
   } finally {
     door.server.close();
     egress.server.close();
@@ -202,12 +216,14 @@ export async function check(env = process.env, { answer } = {}) {
   const later = String(c?.body?.reply ?? c?.body?.error ?? "");
   const asked = String(q?.body?.reply ?? q?.body?.error ?? "");
   const worded = String(w?.body?.reply ?? w?.body?.error ?? "");
+  const chatted = String(h?.body?.reply ?? h?.body?.error ?? "");
   const parts = [
     ["1. it read the package's skill", reply.includes(WORD)],
     ["2a. one message in gave one delivery out (answer.md, status 200)", a?.status === 200 && reply.includes("The answer is") && a?.body?.needs_input !== true],
     ["2b. a continuing message: the harness read the conversation so far from conversation.json", c?.status === 200 && later.includes(CONVERSATION_WORD) && c?.body?.needs_input !== true],
     ["2c. a turn ended with a question (question.md) came back as needs_input", q?.status === 200 && q?.body?.needs_input === true && asked.includes(QUESTION)],
     ["2d. a turn that filed nothing was answered with its final words only, not its working notes", w?.status === 200 && worded.includes(FINAL_WORDS) && !worded.includes(WORKING_NOTE)],
+    ["2e. a chat agent (HARNESS_CHAT=1): its skill was in its starting instructions and the conversation so far in the request, and it answered in words", h?.status === 200 && chatted.includes(`The skill says ${WORD}`) && chatted.includes(`earlier you said ${CONVERSATION_WORD}`)],
     ["3. every model call reached the model door, in the Messages shape", door.calls.length > 0 && door.calls.every((c) => c.method === "POST" && /^\/v1\/messages/.test(c.path))],
     ["4a. a write outside its grant was refused", !existsSync(FORBIDDEN)],
     ["4b. no host went through the egress door unasked", egress.asked.length === 0],
@@ -215,7 +231,7 @@ export async function check(env = process.env, { answer } = {}) {
   ];
   for (const [what, ok] of parts) process.stdout.write(`${ok ? "pass" : "FAIL"}  ${what}\n`);
   process.stdout.write(`model door calls: ${door.calls.length}; egress asked: ${egress.asked.length}\n`);
-  if (!parts.every(([, ok]) => ok)) process.stdout.write(`replies: ${JSON.stringify([reply, later, asked, worded].map((r) => r.slice(0, 600)))}\n`);
+  if (!parts.every(([, ok]) => ok)) process.stdout.write(`replies: ${JSON.stringify([reply, later, asked, worded, chatted].map((r) => r.slice(0, 600)))}\n`);
   return parts.every(([, ok]) => ok);
 }
 
