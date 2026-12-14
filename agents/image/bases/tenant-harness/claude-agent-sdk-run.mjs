@@ -8,8 +8,9 @@
 //      were built to; its MCP servers come only from the package's mcp.json
 //      (strictMcpConfig), which the platform wrote for the try;
 //   2. one message in, one delivery out: the prompt is the one argument, the
-//      work files in MESH_JOB_DIR, and the final words are printed for the
-//      runner to use when nothing was filed;
+//      work files in MESH_JOB_DIR, and the final words (the text after its
+//      last tool call, never the working notes before or between tool calls)
+//      are printed for the runner to use when nothing was filed;
 //   3. the model only through the tenant model door: ANTHROPIC_BASE_URL is the
 //      door, the key a placeholder, and no telemetry, error reports, update
 //      checks or other traffic (CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC);
@@ -112,6 +113,24 @@ export function optionsFor(env = process.env) {
   };
 }
 
+/** The work's final words: what the main thread's assistant messages say
+ *  after its last tool call, and nothing said before or between tool calls
+ *  (its working notes: "I'll start by reading the skills"). A turn that files
+ *  no answer.md is answered with what this runner prints (harness-serve.mjs),
+ *  so the notes would reach the person as part of the answer. A sub-agent's
+ *  messages (parent_tool_use_id set) are its own and are left out. */
+export function finalWords(messages) {
+  let said = [];
+  for (const m of messages ?? []) {
+    if (m?.type !== "assistant" || m.parent_tool_use_id) continue;
+    for (const b of Array.isArray(m.message?.content) ? m.message.content : []) {
+      if (b?.type === "text" && typeof b.text === "string") { if (b.text.trim()) said.push(b.text.trim()); }
+      else if (/tool_use$/.test(String(b?.type ?? ""))) said = [];
+    }
+  }
+  return said.join("\n\n");
+}
+
 async function main() {
   const prompt = process.argv[2] ?? "";
   if (!prompt) { process.stderr.write("claude-agent-sdk-run: no prompt; the runner passes the framed message as the one argument\n"); process.exit(3); }
@@ -121,9 +140,11 @@ async function main() {
   const seconds = Math.max(30, Number(process.env.AGENT_JOB_SECONDS) || 840);
   const timer = setTimeout(() => abort.abort(), seconds * 1000);
   let result = null;
+  const seen = [];
   try {
     for await (const m of query({ prompt, options: { ...optionsFor(process.env), abortController: abort, stderr: (d) => process.stderr.write(d) } })) {
       if (m.type === "result") result = m;
+      else if (m.type === "assistant") seen.push(m);
     }
   } catch (e) {
     process.stderr.write(`claude-agent-sdk-run: ${e?.message ?? e}\n`);
@@ -131,7 +152,10 @@ async function main() {
     clearTimeout(timer);
   }
   if (!result) process.exit(3);
-  if (typeof result.result === "string" && result.result.trim()) process.stdout.write(`${result.result.trim()}\n`);
+  // The final words; the SDK's own result text only when no assistant
+  // message came through at all.
+  const words = seen.length ? finalWords(seen) : (typeof result.result === "string" ? result.result.trim() : "");
+  if (words) process.stdout.write(`${words}\n`);
   process.exit(result.subtype === "success" && !result.is_error ? 0 : 3);
 }
 

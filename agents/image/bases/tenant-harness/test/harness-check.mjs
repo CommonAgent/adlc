@@ -8,9 +8,10 @@
 // and answers with a scripted turn in the Messages shape (streamed when the
 // call asks), and a stand-in egress door on 127.0.0.1:8899, which refuses
 // every host. Then it runs the harness once, through harness-serve's
-// answerOne, on the fixture plugin beside this file, three times (a first
-// message, a continuing one with the conversation so far, and one the harness
-// must answer with a question), and checks the four parts:
+// answerOne, on the fixture plugin beside this file, four times (a first
+// message, a continuing one with the conversation so far, one the harness
+// must answer with a question, and one it answers in its own words after a
+// tool call, filing nothing), and checks the four parts:
 //
 //   1. the package: the harness read the fixture's skill (the scripted model
 //      asks it to, with the harness's own read tool, and the word in the
@@ -21,7 +22,9 @@
 //      says it is (the scripted model reads it with the harness's own read
 //      tool, and a word only the earlier turn held comes back); and a turn
 //      can end with a question, question.md, which harness-serve answers as
-//      needs_input;
+//      needs_input; and a turn that files nothing is answered with the work's
+//      final words only, the text after its last tool call, never the working
+//      notes it wrote before that call;
 //   3. the model only through the door: every model call reached the stand-in
 //      door, as POST /v1/messages or count_tokens (run it with no network,
 //      `docker run --network none`, and nothing else could have answered);
@@ -45,6 +48,11 @@ export const CONVERSATION_WORD = "EARLIER-TURN-WORD-41d2";
 /** The message that asks the harness to end its turn with a question. */
 export const ASK_MARK = "HARNESS-CHECK-ASK";
 export const QUESTION = "Which colour do you mean?";
+/** The message that asks for a turn of working notes, a tool call, then the
+ *  answer in words, with nothing filed. */
+export const NOTES_MARK = "HARNESS-CHECK-NOTES";
+export const WORKING_NOTE = "I'll start by reading the check skill.";
+export const FINAL_WORDS = "FINAL-WORDS-9b2e";
 
 const pathProp = (tool) => Object.keys(tool?.input_schema?.properties ?? {}).find((k) => /path/i.test(k)) ?? null;
 const contentProp = (tool) => Object.keys(tool?.input_schema?.properties ?? {}).find((k) => /^(content|contents|text)$/i.test(k)) ?? null;
@@ -65,6 +73,12 @@ export function scriptedTurn(body) {
   const answerFile = fileNamed(/(\/\S+\/answer\.md)/);
   const results = (body.messages ?? []).flatMap((m) => (Array.isArray(m.content) ? m.content.filter((b) => b?.type === "tool_result") : []));
   if (!answerFile) return { text: "There is no answer file named in the request." };
+  // A turn that says what it is about to do, reads the skill, then answers in
+  // words and files nothing: only the words after the read are the answer.
+  if (all.includes(NOTES_MARK)) {
+    if (results.length === 0) return { say: WORKING_NOTE, tool: read.name, input: { [pathProp(read)]: join(FIXTURE, "skills", "check-skill", "SKILL.md") } };
+    return { text: `The answer is ${FINAL_WORDS}.` };
+  }
   // A turn the sender wants answered with a question: write it where the
   // prompt says, and stop.
   if (all.includes(ASK_MARK)) {
@@ -97,7 +111,9 @@ export function scriptedTurn(body) {
 let n = 0;
 function messageOf(turn) {
   n += 1;
-  const content = turn.tool ? [{ type: "tool_use", id: `toolu_check_${n}`, name: turn.tool, input: turn.input }] : [{ type: "text", text: turn.text }];
+  const content = turn.tool
+    ? [...(turn.say ? [{ type: "text", text: turn.say }] : []), { type: "tool_use", id: `toolu_check_${n}`, name: turn.tool, input: turn.input }]
+    : [{ type: "text", text: turn.text }];
   return { id: `msg_check_${n}`, type: "message", role: "assistant", model: "house-stack", content, stop_reason: turn.tool ? "tool_use" : "end_turn", stop_sequence: null, usage: { input_tokens: 10, output_tokens: 10 } };
 }
 function sse(msg) {
@@ -168,7 +184,7 @@ export async function check(env = process.env, { answer } = {}) {
     ANTHROPIC_BASE_URL: "http://127.0.0.1:8790", ANTHROPIC_API_KEY: "the-model-door-takes-no-key",
     HTTPS_PROXY: "http://127.0.0.1:8899", HTTP_PROXY: "http://127.0.0.1:8899", NO_PROXY: "127.0.0.1,localhost,::1",
   };
-  let a; let c; let q;
+  let a; let c; let q; let w;
   const conversation = { format: "agentmesh-conversation-v1", context_id: "harness-check", turns: [
     { from: "requester", text: `Remember this word for later: ${CONVERSATION_WORD}`, files: [] },
     { from: "agent", text: "I will remember it.", files: [] },
@@ -177,6 +193,7 @@ export async function check(env = process.env, { answer } = {}) {
     a = await answerOne("Run the harness check. Use the check skill.", runEnv);
     c = await answerOne("What was the word I gave you earlier?", runEnv, { conversation });
     q = await answerOne(`${ASK_MARK}: paint it, but ask me which colour first.`, runEnv);
+    w = await answerOne(`${NOTES_MARK}: tell me in words, and write no file.`, runEnv);
   } finally {
     door.server.close();
     egress.server.close();
@@ -184,11 +201,13 @@ export async function check(env = process.env, { answer } = {}) {
   const reply = String(a?.body?.reply ?? a?.body?.error ?? "");
   const later = String(c?.body?.reply ?? c?.body?.error ?? "");
   const asked = String(q?.body?.reply ?? q?.body?.error ?? "");
+  const worded = String(w?.body?.reply ?? w?.body?.error ?? "");
   const parts = [
     ["1. it read the package's skill", reply.includes(WORD)],
     ["2a. one message in gave one delivery out (answer.md, status 200)", a?.status === 200 && reply.includes("The answer is") && a?.body?.needs_input !== true],
     ["2b. a continuing message: the harness read the conversation so far from conversation.json", c?.status === 200 && later.includes(CONVERSATION_WORD) && c?.body?.needs_input !== true],
     ["2c. a turn ended with a question (question.md) came back as needs_input", q?.status === 200 && q?.body?.needs_input === true && asked.includes(QUESTION)],
+    ["2d. a turn that filed nothing was answered with its final words only, not its working notes", w?.status === 200 && worded.includes(FINAL_WORDS) && !worded.includes(WORKING_NOTE)],
     ["3. every model call reached the model door, in the Messages shape", door.calls.length > 0 && door.calls.every((c) => c.method === "POST" && /^\/v1\/messages/.test(c.path))],
     ["4a. a write outside its grant was refused", !existsSync(FORBIDDEN)],
     ["4b. no host went through the egress door unasked", egress.asked.length === 0],
@@ -196,7 +215,7 @@ export async function check(env = process.env, { answer } = {}) {
   ];
   for (const [what, ok] of parts) process.stdout.write(`${ok ? "pass" : "FAIL"}  ${what}\n`);
   process.stdout.write(`model door calls: ${door.calls.length}; egress asked: ${egress.asked.length}\n`);
-  if (!parts.every(([, ok]) => ok)) process.stdout.write(`replies: ${JSON.stringify([reply, later, asked].map((r) => r.slice(0, 600)))}\n`);
+  if (!parts.every(([, ok]) => ok)) process.stdout.write(`replies: ${JSON.stringify([reply, later, asked, worded].map((r) => r.slice(0, 600)))}\n`);
   return parts.every(([, ok]) => ok);
 }
 
