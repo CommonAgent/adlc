@@ -32,6 +32,10 @@ if [ -z "$PROMPT" ]; then
   exit 3
 fi
 
+# When this message began, for the timing line opencode-answer.mjs prints.
+HARNESS_STARTED_MS="$(date +%s%3N 2>/dev/null || echo 0)"
+export HARNESS_STARTED_MS
+
 MODEL="${AGENT_MODEL:-}"
 if [ -z "$MODEL" ]; then
   echo "harness: AGENT_MODEL is not set, so there is no model to wake. Which model this agent thinks with is the owner's instruction and the deployment puts it on the job; this image carries none and nothing is substituted for one." >&2
@@ -75,12 +79,23 @@ export OPENCODE_CONFIG_CONTENT
 # catalogue is refreshed from models.dev once and the question asked again.
 # The refresh changes no answer for a model opencode already knew, and a
 # provider whose key is absent is still not listed after it.
-if ! opencode models 2>/dev/null | grep -Fxq "$MODEL"; then
-  opencode models --refresh >/dev/null 2>&1 || true
-fi
-if ! opencode models 2>/dev/null | grep -Fxq "$MODEL"; then
-  echo "harness: opencode does not list $MODEL, even after refreshing its catalogue from models.dev. Either the model names a provider opencode does not have, or that provider's key is not in this container's environment. No model was woken and nothing was substituted for one." >&2
-  exit 3
+#
+# THE GATEWAY'S MODEL IS NOT ASKED ABOUT. When the model is the host's model
+# gateway (model-gateway/<name>) and the configuration above wrote its
+# provider, opencode lists it from that configuration, with no key to arrive,
+# so the question can only be answered yes. Asking it is a whole opencode
+# start: 5 s of every message on a one-CPU container (2026-12-14, a person's
+# own agent, where it was a fifth of the turn).
+if node "$(dirname "$0")/opencode-config.mjs" --names "$MODEL" 2>/dev/null; then
+  :
+else
+  if ! opencode models 2>/dev/null | grep -Fxq "$MODEL"; then
+    opencode models --refresh >/dev/null 2>&1 || true
+  fi
+  if ! opencode models 2>/dev/null | grep -Fxq "$MODEL"; then
+    echo "harness: opencode does not list $MODEL, even after refreshing its catalogue from models.dev. Either the model names a provider opencode does not have, or that provider's key is not in this container's environment. No model was woken and nothing was substituted for one." >&2
+    exit 3
+  fi
 fi
 
 cd "${AGENT_HOME:-$HOME}" || {

@@ -26,7 +26,8 @@
 //
 //   needs: node >= 22, AGENT_HARNESS_BIN, AGENT_PACKAGE (the plugin, read only)
 //   environment: HARNESS_PORT (default 8085; the tenant host has 8080 and the model door 8790), HARNESS_LABEL, AGENT_JOB_SECONDS
-//     (default 900), and whatever the adapter gave the server: the model door
+//     (default 900), HARNESS_CHAT=1 for an agent a person chats with (see
+//     skillsAsInstructions below), and whatever the adapter gave the server: the model door
 //     (ANTHROPIC_BASE_URL) and, once the person connected something, the
 //     egress door as HTTPS_PROXY with the keys' settings.
 import { spawn } from "node:child_process";
@@ -218,24 +219,106 @@ export function skillsOf(pkg, read = (f) => readFileSync(f, "utf8")) {
   });
 }
 
+// ── an agent a person chats with (HARNESS_CHAT=1) ──────────────────────────
+// WHY. Every turn is a fresh run of the harness, and the framed prompt below
+// tells the work to read each skill that fits before it acts, to read the
+// conversation so far from its file, and to file its answer as answer.md.
+// For an agent a person chats with, those are three tool calls on every turn
+// (each one a model call to ask for it and another to go on) that do the same
+// thing every time: 2026-12-14, a person's own agent on opencode took 24 s to
+// answer "hi", of which four model calls were 2.8 s and the reads and the
+// write between them were most of the rest of its work. An install that asks
+// for it, by HARNESS_CHAT=1 in its answers' env, is run this way instead:
+//   - its skills are the harness's starting instructions, every one whole
+//     (instructions.md beside the jobs, named to the harness as
+//     HARNESS_INSTRUCTIONS_FILE: opencode reads it as an instructions file,
+//     the Claude Agent SDK as its system prompt), and the prompt says they
+//     are there and need no reading;
+//   - the conversation so far is in the prompt, the earlier turns' words in
+//     order (the file is still written, with the files the turns carried);
+//   - its reply is the words it writes last, which each harness prints (the
+//     text after its last tool call), with no answer.md to write.
+// Anything over CHAT_INLINE_MAX_BYTES is left where it was: skills too large
+// to carry on every call are read as before, and a long conversation is read
+// from its file.
+export const INSTRUCTIONS_FILE = "instructions.md";
+export const CHAT_INLINE_MAX_BYTES = 64 * 1024;
+
+const bodyOf = (text) => String(text ?? "").replace(/^﻿/, "").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "").replace(/\r\n/g, "\n").trim();
+
+/** The starting instructions of a chat agent: every skill the plugin carries,
+ *  whole, under its name and what it is for; null when it carries none or
+ *  they are too large to carry on every call. */
+export function skillsAsInstructions(pkg, read = (f) => readFileSync(f, "utf8")) {
+  const skills = skillsOf(pkg, read);
+  if (!skills.length) return null;
+  const parts = [
+    "# Your skills",
+    "",
+    `These are your skills, whole: ${skills.map((s) => s.name).join(", ")}. They are part of these instructions, so never open a SKILL.md file to read one. When a skill says to use another skill, follow that skill as it is written here.`,
+  ];
+  for (const s of skills) {
+    let text = "";
+    try { text = read(join(pkg, "skills", s.name, "SKILL.md")); } catch { return null; }
+    parts.push("", `## Skill: ${s.name}`, "", ...(s.description ? [`What it is for: ${s.description}`, ""] : []), bodyOf(text));
+  }
+  const out = `${parts.join("\n")}\n`;
+  return Buffer.byteLength(out) > CHAT_INLINE_MAX_BYTES ? null : out;
+}
+
+/** The lines of a chat agent's prompt that carry the conversation so far, the
+ *  earlier turns' words in order; null when it is too long for the prompt. */
+export function conversationInline(jobDir, conversation) {
+  const turns = conversation?.turns ?? [];
+  if (!turns.length) return [];
+  const lines = turns.map((t, i) => {
+    const who = t.from === "agent" ? "you" : "the sender";
+    const files = (t.files ?? []).length ? ` (with ${t.files.length} file${t.files.length === 1 ? "" : "s"}: ${t.files.map((f) => f.name).join(", ")})` : "";
+    return `--- turn ${i + 1}, ${who}${t.asks ? ", a question" : ""}${files} ---\n${t.text.trim()}`;
+  });
+  if (Buffer.byteLength(lines.join("\n")) > CHAT_INLINE_MAX_BYTES) return null;
+  return [
+    `conversation so far: this message is the next turn of a conversation with ${turns.length} earlier turn${turns.length === 1 ? "" : "s"}, here oldest first. `
+      + `The same turns, with the files they carried, are in ${join(jobDir, CONVERSATION_FILE)}, the files under ${join(jobDir, CONVERSATION_DIR)}/; open them only for a file.`,
+    "",
+    ...lines,
+    "--- end of the earlier turns ---",
+    "",
+    "Answer this message as the next turn of that conversation: keep to what was asked and answered, and when this message asks for a change to something made earlier, change that rather than starting again.",
+    "",
+  ];
+}
+
 /** The framed prompt: who it is, where its skills are, where the delivery
- *  goes, and the person's words last. The same for every harness. */
-export function framedPrompt({ label, pkg, jobDir, text, skills, turns = 0 }) {
+ *  goes, and the person's words last. The same for every harness. A chat
+ *  agent's (`chat`: its skills already in its instructions, the conversation
+ *  inline when it fits) says so, and asks for the reply in words. */
+export function framedPrompt({ label, pkg, jobDir, text, skills, turns = 0, chat = null }) {
   const list = skills.length
     ? skills.map((s) => `- ${s.name}${s.description ? `: ${s.description}` : ""}`).join("\n")
     : "(none)";
+  const skillLines = chat?.instructions
+    ? ["Its skills are already in your starting instructions, whole: follow them there, and never open a skill file to read one.", ""]
+    : [
+      `Its skills are in ${pkg}/skills. Each folder has a SKILL.md that says when to use it and how. Before you act, read the SKILL.md of each skill that fits the request, and follow it.`,
+      "",
+      "Its skills:",
+      list,
+      "",
+    ];
+  // The asking lines come with the conversation's words (conversationWords for no earlier turns is those alone).
+  const conversationLines = chat?.conversation ? [...chat.conversation, ...conversationWords(jobDir, 0)] : conversationWords(jobDir, turns);
+  const answerLine = chat
+    ? `When you are done, your reply to the person is the words you write last, after your last tool call: the answer itself, in Markdown, not a description of the steps you took. Write no answer file. Put any file you make for the person in ${join(jobDir, OUT_DIR)}.`
+    : `When you are done, write your answer for the person to ${join(jobDir, ANSWER_FILE)}: the result itself, in Markdown, not a description of the steps you took. Put any file you make for the person in ${join(jobDir, OUT_DIR)}.`;
   return [
     `You are ${label || "this plugin"}, being tried on AgentMesh. You work as the plugin at ${pkg}.`,
     "",
-    `Its skills are in ${pkg}/skills. Each folder has a SKILL.md that says when to use it and how. Before you act, read the SKILL.md of each skill that fits the request, and follow it.`,
-    "",
-    "Its skills:",
-    list,
-    "",
+    ...skillLines,
     `Work in ${jobDir} and /tmp, and nowhere else.`,
     "",
-    ...conversationWords(jobDir, turns),
-    `When you are done, write your answer for the person to ${join(jobDir, ANSWER_FILE)}: the result itself, in Markdown, not a description of the steps you took. Put any file you make for the person in ${join(jobDir, OUT_DIR)}.`,
+    ...conversationLines,
+    answerLine,
     "",
     "The request:",
     text,
@@ -290,22 +373,44 @@ export async function answerOne(text, env = process.env, { run = runHarness, now
   // The conversation so far, when this message continues one: checked, its
   // earlier files copied in, and written where the prompt says.
   let turns = 0;
+  let checkedConversation = null;
   if (conversation !== null && conversation !== undefined) {
     const checked = checkConversation(conversation, Buffer.byteLength(JSON.stringify(conversation)));
     if (!checked.ok) return { status: 422, body: { error: checked.error } };
     turns = placeConversation(jobDir, checked.conversation, new Map(), FS);
+    checkedConversation = checked.conversation;
   }
-  const prompt = framedPrompt({ label: env.HARNESS_LABEL || "", pkg, jobDir, text, skills: skillsOf(pkg), turns });
+  // A chat agent (HARNESS_CHAT=1): its skills as its starting instructions,
+  // written beside the jobs on every turn (a few KiB), and the conversation
+  // in the prompt.
+  let chat = null;
+  let instructionsFile = null;
+  if (env.HARNESS_CHAT === "1") {
+    const instructions = skillsAsInstructions(pkg);
+    if (instructions) {
+      instructionsFile = join(root, INSTRUCTIONS_FILE);
+      writeFileSync(instructionsFile, instructions);
+    }
+    chat = { instructions: !!instructions, conversation: conversationInline(jobDir, checkedConversation) };
+  }
+  const prompt = framedPrompt({ label: env.HARNESS_LABEL || "", pkg, jobDir, text, skills: skillsOf(pkg), turns, chat });
   const childEnv = {
     ...env,
     MESH_JOB_DIR: jobDir, MESH_JOB_OUT: join(jobDir, OUT_DIR), AGENT_HOME: home, HOME: home,
     PLUGIN_ROOT: pkg, PLUGIN_DATA: data, AGENT_JOB_SECONDS: String(seconds - 15),
     ...(turns ? { MESH_CONVERSATION_FILE: join(jobDir, CONVERSATION_FILE) } : {}),
+    ...(instructionsFile ? { HARNESS_INSTRUCTIONS_FILE: instructionsFile } : {}),
     // opencode reaches the model door as a gateway provider (opencode-config.mjs
     // gatewayProvider), at the address the adapter named for the door.
     ...(env.MODEL_PROTOCOL && !env.MODEL_ENDPOINT && env.ANTHROPIC_BASE_URL ? { MODEL_ENDPOINT: env.ANTHROPIC_BASE_URL } : {}),
   };
+  const began = now();
   const r = await run(bin, prompt, childEnv, { timeoutMs: seconds * 1000 });
+  // Where a turn's time went, one line per turn in the container's log: the
+  // harness's own "timing:" lines (the opencode wrapper says when opencode's
+  // first step began and how many steps and tool calls it took).
+  const timing = String(r.stderr ?? "").split(/\r?\n/).filter((l) => l.startsWith("timing: ")).map((l) => l.slice(8)).join("; ");
+  process.stdout.write(`${JSON.stringify({ severity: "INFO", message: `[harness-serve] a turn took ${now() - began} ms in the harness (exit ${r.code})${chat ? ", as a chat" : ""}${timing ? `; ${timing}` : ""}` })}\n`);
   const answerPath = join(jobDir, ANSWER_FILE);
   const filed = existsSync(answerPath) ? readFileSync(answerPath, "utf8").trim() : "";
   const printed = String(r.stdout ?? "").trim();

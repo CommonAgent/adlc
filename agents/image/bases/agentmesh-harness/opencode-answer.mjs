@@ -43,6 +43,32 @@ export function finalWords(events) {
   return { text: [...said.values()].filter(Boolean).join("\n\n"), errors };
 }
 
+/**
+ * Where a turn's time went, from the same events: when opencode's first step
+ * began after the harness did (`startedMs`, epoch ms; everything before it is
+ * the harness and opencode starting), how many steps (each one model call)
+ * and which tool calls, and when the last event came. One line, for the
+ * container's log (harness-serve.mjs prints the harness's "timing:" lines);
+ * "" when the events carry no times.
+ */
+export function timingOf(events, startedMs) {
+  const times = [];
+  let steps = 0;
+  const tools = [];
+  for (const line of String(events ?? "").split(/\r?\n/)) {
+    let ev;
+    try { ev = JSON.parse(line); } catch { continue; }
+    if (!ev || typeof ev !== "object") continue;
+    if (Number.isFinite(ev.timestamp)) times.push(ev.timestamp);
+    if (ev.type === "step_start") steps += 1;
+    else if (ev.type === "tool_use") tools.push(String(ev.part?.tool ?? "a tool"));
+  }
+  const start = Number(startedMs);
+  if (!times.length || !Number.isFinite(start) || start <= 0) return "";
+  return `opencode's first step began ${Math.min(...times) - start} ms in, the last event came at ${Math.max(...times) - start} ms; `
+    + `${steps} step${steps === 1 ? "" : "s"}, ${tools.length ? `tool calls: ${tools.join(", ")}` : "no tool calls"}`;
+}
+
 const thisFile = process.argv[1] ? process.argv[1].replace(/\\/g, "/").split("/").pop() : "";
 if (thisFile && import.meta.url.endsWith(thisFile)) {
   let raw = "";
@@ -52,5 +78,7 @@ if (thisFile && import.meta.url.endsWith(thisFile)) {
   }
   const { text, errors } = finalWords(raw);
   for (const e of errors) process.stderr.write(`opencode: ${e}\n`);
+  const timing = timingOf(raw, process.env.HARNESS_STARTED_MS);
+  if (timing) process.stderr.write(`timing: ${timing}\n`);
   if (text) process.stdout.write(`${text}\n`);
 }

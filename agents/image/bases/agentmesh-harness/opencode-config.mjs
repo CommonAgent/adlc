@@ -28,6 +28,8 @@
 // read the rule without a container.
 //
 //   node opencode-config.mjs      prints the configuration as JSON
+//   node opencode-config.mjs --names <model>
+//                                 exit 0 when the configuration itself names the model
 import { readFileSync } from "node:fs";
 
 export const SCHEMA = "https://opencode.ai/config.json";
@@ -121,7 +123,22 @@ export function configFor(env = process.env) {
   // A try in the tenant sandbox (HARNESS_READS_MCP_JSON): no update checks and
   // no sharing, which would reach the network around the egress door.
   const sandbox = env.HARNESS_READS_MCP_JSON === "1" ? { autoupdate: false, share: "disabled" } : {};
-  return { $schema: SCHEMA, ...sandbox, ...(provider ? { provider } : {}), ...(mcp ? { mcp } : {}), permission: { external_directory: external } };
+  // A chat agent's starting instructions (harness-serve.mjs, HARNESS_CHAT):
+  // its skills, whole, which opencode puts in its system prompt from this
+  // file, so no turn reads a skill with a tool call.
+  const instructions = String(env.HARNESS_INSTRUCTIONS_FILE ?? "").trim();
+  return { $schema: SCHEMA, ...sandbox, ...(provider ? { provider } : {}), ...(mcp ? { mcp } : {}), ...(instructions.startsWith("/") ? { instructions: [instructions] } : {}), permission: { external_directory: external } };
+}
+
+/** Whether the configuration names this model itself: the host's gateway,
+ *  model-gateway/<name>, with its provider block written. opencode lists such
+ *  a model from the configuration alone, with no key to arrive, so the
+ *  harness need not ask it (`opencode models` is a whole opencode start, 5 s
+ *  on a one-CPU container, on every message). */
+export function namesModel(config, model) {
+  const m = String(model ?? "");
+  if (!m.startsWith(`${GATEWAY_PROVIDER}/`)) return false;
+  return !!config?.provider?.[GATEWAY_PROVIDER]?.models?.[m.slice(GATEWAY_PROVIDER.length + 1)];
 }
 
 // THE PACKAGE'S MCP SERVERS, for a try in the tenant sandbox
@@ -205,5 +222,7 @@ export function gatewayProvider(env = process.env) {
 
 const thisFile = process.argv[1] ? process.argv[1].replace(/\\/g, "/").split("/").pop() : "";
 if (thisFile && import.meta.url.endsWith(thisFile)) {
+  // `--names <model>`: exit 0 when the configuration names the model itself.
+  if (process.argv[2] === "--names") process.exit(namesModel(configFor(process.env), process.argv[3]) ? 0 : 1);
   process.stdout.write(JSON.stringify(configFor(process.env)));
 }
