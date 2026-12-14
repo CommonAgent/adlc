@@ -85,6 +85,7 @@ COPY harness ${HARNESS_BIN}
 # Beside the script that runs it, because the script calls it by its own
 # directory: two files, one place, and neither is in the agent's home.
 COPY opencode-config.mjs /opt/harness/bin/opencode-config.mjs
+COPY opencode-answer.mjs /opt/harness/bin/opencode-answer.mjs
 RUN chmod 0755 ${HARNESS_BIN}
 
 # The catalogue says the images built from this context provide a harness on

@@ -94,7 +94,15 @@ cd "${AGENT_HOME:-$HOME}" || {
 # that ran and answered nothing.
 RAW="$(mktemp)"
 trap 'rm -f "$RAW"' EXIT
-opencode run --model "$MODEL" -- "$PROMPT" </dev/null >"$RAW"
+#
+# ONLY THE FINAL WORDS ARE PRINTED. Piped, `opencode run` prints every text
+# part the model writes, so its plain output is the model's working notes
+# ("I'll start by reading the skills") with the answer at the end, and a turn
+# that files no answer.md is answered with what this prints (2026-12-13: a
+# person's own agent answered "how's it going" with its notes and a status
+# report). So opencode is asked for its events, and opencode-answer.mjs prints
+# the text the model wrote after its last tool call, and nothing before it.
+opencode run --format json --model "$MODEL" -- "$PROMPT" </dev/null >"$RAW"
 CODE=$?
 
 # stderr is NOT swallowed, and that is the one deliberate difference from the
@@ -102,6 +110,7 @@ CODE=$?
 # here the container is gone a second after it answers, so what opencode said
 # on the way to saying nothing is the only clue anybody gets, and the
 # entrypoint prints it to the container's log on a failure. stdout is what
-# becomes the reply, so none of that noise reaches the sender.
-sed 's/\x1b\[[0-9;]*m//g' "$RAW" | grep -v "^> build" | sed '/^[[:space:]]*$/d'
+# becomes the reply, so none of that noise reaches the sender: an error
+# opencode reports among its events is said on stderr too.
+node "$(dirname "$0")/opencode-answer.mjs" "$RAW"
 exit $CODE

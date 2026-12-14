@@ -18,7 +18,11 @@
 // The harness is the program the base names in AGENT_HARNESS_BIN (opencode's
 // wrapper, or the Claude Agent SDK's runner), called with the framed prompt as
 // its one argument, in a job folder of its own. What it files in the job
-// folder is the delivery; what it printed is used only when it filed nothing.
+// folder is the delivery; what it printed is used only when it filed nothing,
+// and each harness prints only the work's final words for that: the text
+// after its last tool call, never its working notes before or between tool
+// calls (the opencode wrapper through opencode-answer.mjs, the Claude Agent
+// SDK's runner through its finalWords).
 //
 //   needs: node >= 22, AGENT_HARNESS_BIN, AGENT_PACKAGE (the plugin, read only)
 //   environment: HARNESS_PORT (default 8085; the tenant host has 8080 and the model door 8790), HARNESS_LABEL, AGENT_JOB_SECONDS
