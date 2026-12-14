@@ -476,7 +476,7 @@ test("a harness try is built on the harness's image from the catalogue, with the
   }
   const got = Object.fromEntries(Object.entries(parts).map(([k, v]) => [k, gunzipSync(Buffer.from(v.join(""), "base64")).toString("utf8")]));
   assert.deepEqual(Object.keys(got).sort(), ["Dockerfile", "mcp.json", "plugin.json"]);
-  assert.match(got.Dockerfile, /^FROM us-east1-docker\.pkg\.dev\/example-tenants\/tries\/harness-claude-agent-sdk:0\.3\.323-4$/m);
+  assert.match(got.Dockerfile, /^FROM us-east1-docker\.pkg\.dev\/example-tenants\/tries\/harness-claude-agent-sdk:0\.3\.323-5$/m);
   assert.match(got.Dockerfile, /^COPY \["skills\/ai-sdk", "\/opt\/agent\/plugin\/skills\/ai-sdk"\]$/m);
   assert.match(got.Dockerfile, /^COPY \["\.agentmesh-harness\/mcp\.json", "\/opt\/agent\/plugin\/mcp\.json"\]$/m);
   assert.ok(!/hooks/.test(got.Dockerfile), "no hooks are copied");
