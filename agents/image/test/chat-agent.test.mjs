@@ -59,12 +59,37 @@ test("framedPrompt as a chat: skills in the instructions, the conversation inlin
   const p = framedPrompt({ label: "Jun's agent", pkg: "/opt/agent/plugin", jobDir: "/tmp/j", text: "Which finishes first?", skills: [{ name: "a", description: "" }], turns: 2, chat: { instructions: true, conversation: inline } });
   assert.match(p, /already in your starting instructions/);
   assert.ok(!/read the SKILL\.md/.test(p), "it is not told to read the skills");
-  assert.ok(p.includes("--- turn 1, the sender ---\nwhat's running in Marketing?") && p.includes("--- turn 2, you ---\nFifteen items."));
+  assert.ok(p.includes("--- turn 1, the person ---\nwhat's running in Marketing?") && p.includes("--- turn 2, you ---\nFifteen items."));
   assert.ok(!/Read it before you answer/.test(p), "it is not told to read the conversation file");
   assert.match(p, /question\.md/, "it may still end its turn with a question");
   assert.match(p, /Write no answer file/);
   assert.ok(!p.includes("answer.md"));
-  assert.ok(p.endsWith("The request:\nWhich finishes first?"));
+  assert.ok(p.endsWith("The person's new message:\nWhich finishes first?"));
+});
+
+test("framedPrompt as a chat: the earlier turns are the conversation, not claims to check, and only the new message is answered", () => {
+  // 2026-12-14, dev: asked "Which of those finishes first?", a person's own agent audited its earlier reply against the tools, out loud.
+  const conversation = { turns: [{ from: "requester", text: "what's running in Marketing this week?", files: [] }, { from: "agent", text: "Three items: Webinar kit, Copywriter 2, audience-manager.", files: [] }] };
+  const inline = conversationInline("/tmp/j", conversation);
+  const p = framedPrompt({ label: "Jun's agent", pkg: "/opt/agent/plugin", jobDir: "/tmp/j", text: "Which of those finishes first?", skills: [], turns: 2, chat: { instructions: true, conversation: inline } });
+  assert.match(p, /conversation so far: what you and the person writing to you have already said to each other, 2 turns, oldest first/);
+  assert.match(p, /Your turns are replies you already gave: they stand as said, and are not claims to check\./);
+  assert.match(p, /Answer only the person's new message, below, as your next turn/);
+  assert.match(p, /Don't repeat, re-check or comment on your earlier replies unless the new message asks you to\./);
+  assert.match(p, /Not the steps you took or what you checked, and nothing about your earlier replies\./);
+  assert.ok(!/keep to what was asked and answered/.test(p), "nothing asks it to hold the new answer against the earlier one");
+  // The earlier turns come before the rules for the reply, and the new message last, after them.
+  assert.ok(p.indexOf("--- end of the conversation so far ---") < p.indexOf("Answer only the person's new message"));
+  assert.ok(p.lastIndexOf("Three items") < p.indexOf("The person's new message:"));
+});
+
+test("framedPrompt: a chat agent is the person's own agent on AgentMesh; a plugin is being tried", () => {
+  const chat = framedPrompt({ label: "Jun's agent", pkg: "/opt/agent/plugin", jobDir: "/tmp/j", text: "hi", skills: [], turns: 0, chat: { instructions: true, conversation: [] } });
+  assert.ok(chat.startsWith("You are Jun's agent, the person's own agent on AgentMesh: you work for the person writing to you."));
+  assert.ok(!/being tried/.test(chat));
+  const tried = framedPrompt({ label: "Brief writer", pkg: "/p", jobDir: "/tmp/j", text: "hi", skills: [], turns: 0 });
+  assert.ok(tried.startsWith("You are Brief writer, being tried on AgentMesh."));
+  assert.ok(tried.endsWith("The request:\nhi"));
 });
 
 test("framedPrompt as before when not a chat, and a chat whose skills or conversation do not fit falls back to reading them", () => {
