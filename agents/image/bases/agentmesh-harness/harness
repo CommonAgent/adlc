@@ -98,6 +98,17 @@ else
   fi
 fi
 
+# NOTHING IS INSTALLED INTO ITS CONFIGURATION FOLDER, in the tenant sandbox
+# (HARNESS_READS_MCP_JSON). On a fresh home opencode starts installing
+# @opencode-ai/plugin from npm into ~/.config/opencode in the background, for
+# plugins that folder might hold; it holds none here, and the attempt reaches
+# for registry.npmjs.org around the egress door (the contract check caught it
+# once the models question above stopped warming the home first). opencode
+# leaves a folder it cannot write alone, so the folder is made read only.
+if [ "${HARNESS_READS_MCP_JSON:-}" = 1 ] && [ -n "${HOME:-}" ]; then
+  mkdir -p "$HOME/.config/opencode" 2>/dev/null && chmod 0555 "$HOME/.config/opencode" 2>/dev/null || true
+fi
+
 cd "${AGENT_HOME:-$HOME}" || {
   echo "harness: ${AGENT_HOME:-$HOME} is not a directory this container can enter, and it is where the agent's package and its instructions file are." >&2
   exit 3
