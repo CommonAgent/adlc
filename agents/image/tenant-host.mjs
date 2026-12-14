@@ -496,6 +496,31 @@ export function localExecution({ entrypoint, baseEnv, tenant, spawnImpl = spawn,
 }
 
 /**
+ * The work's own server started as the agent wakes, beside the adapter, rather
+ * than by its first message: an outside agent tried on the mesh, whose work is
+ * http-agent.mjs (it has answers.json beside it), is run once with `--warm`,
+ * as the work's user and with the work's environment, which starts its server
+ * and exits. A harness image's server (harness-serve.mjs) starts its live
+ * harness as it starts, so the harness is up, or on its way, while the adapter
+ * connects. Any other work has no server to start: nothing is run. Returns
+ * the child, or null.
+ */
+export function warmWork({ entrypoint, baseEnv, tenant, agentDir, cwd = JOBS_ROOT, spawnImpl = spawn, user = AGENT_USER }) {
+  if (!existsSync(join(agentDir, "answers.json"))) return null;
+  try {
+    const child = spawnImpl(process.execPath, [entrypoint, "--warm"], {
+      cwd, env: workEnv(baseEnv, null, tenant), stdio: ["ignore", "inherit", "inherit"],
+      ...(process.getuid?.() === 0 ? { uid: user.uid, gid: user.gid } : {}),
+    });
+    child.on?.("error", (e) => log(`the work's own server could not be started ahead of its first message: ${e?.message ?? e}`));
+    return child;
+  } catch (err) {
+    log(`the work's own server could not be started ahead of its first message: ${err?.message ?? err}`);
+    return null;
+  }
+}
+
+/**
  * The work's updates, carried into the adapter's own job folder while the job
  * runs. The work writes status lines to updates.jsonl in its folder under
  * /tmp/mesh, and the supervisor copies that folder into the adapter's only
@@ -1003,6 +1028,8 @@ async function main() {
     const adapter = spawn(places.bin, ["start", "--inbox", "--name", name, "--unattended"], {
       env: meshEnv, uid: MESH_USER.uid, gid: MESH_USER.gid, stdio: ["ignore", "inherit", "inherit"],
     });
+    // The work's own server, started while the adapter connects (warmWork).
+    warmWork({ entrypoint, baseEnv: process.env, tenant, agentDir: process.env.AGENT_DIR ?? "/opt/agent", user: workUser });
     let exited = null;
     const died = new Promise((r) => adapter.on("exit", (code, signal) => { exited = String(signal ?? code); r(exited); }));
     const stopAdapter = async () => {

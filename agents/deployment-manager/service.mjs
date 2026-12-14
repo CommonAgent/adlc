@@ -415,7 +415,7 @@ const stop = (step, error, state) => { throw new Stop(step, error, state); };
 // http-agent.mjs as the work. Written by the House Stack's model and checked
 // by rule twice: by the platform at filing, and here, the same rules.
 
-const ANSWER_KEYS = ["over", "port", "health", "start", "env", "token", "ask", "reply", "files", "working", "attach", "conversation", "asks", "job_seconds"];
+const ANSWER_KEYS = ["over", "port", "health", "start", "env", "token", "ask", "reply", "files", "working", "attach", "conversation", "asks", "session", "job_seconds"];
 const ANSWER_FIELD_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const ANSWER_PATH_RE = /^\/[A-Za-z0-9._~!&'()*+,;=:@%/?{}-]{0,299}$/;
 const HEADER_RE = /^[A-Za-z0-9-]{1,64}$/;
@@ -517,8 +517,13 @@ export function readAnswers(raw) {
   // (docs/harness-contract.md, rule 2); both optional.
   const conversation = raw.conversation === undefined || raw.conversation === null ? null : field("conversation", raw.conversation);
   const asks = raw.asks === undefined || raw.asks === null ? null : field("asks", raw.asks);
+  // The conversation's key (the sender and the A2A context, as the host keys
+  // the conversation) goes in the ask's body under this field, so a server that
+  // keeps a live session per conversation puts the message in the right one
+  // (docs/harness-contract.md, rule 2); optional.
+  const session = raw.session === undefined || raw.session === null ? null : field("session", raw.session);
   if (!Number.isInteger(raw.job_seconds) || raw.job_seconds < 60 || raw.job_seconds > 3000) no("job_seconds is a whole number of seconds from 60 to 3000");
-  return { over: "http", port: raw.port, health, start, env, token, ask, reply, files, working, attach, ...(conversation ? { conversation } : {}), ...(asks ? { asks } : {}), job_seconds: raw.job_seconds };
+  return { over: "http", port: raw.port, health, start, env, token, ask, reply, files, working, attach, ...(conversation ? { conversation } : {}), ...(asks ? { asks } : {}), ...(session ? { session } : {}), job_seconds: raw.job_seconds };
 }
 
 /** The most an agent's draft descriptor may weigh, as JSON. */

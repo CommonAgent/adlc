@@ -144,6 +144,133 @@ export function finalWords(messages) {
   return said.join("\n\n");
 }
 
+// ── a live harness (docs/harness-contract.md, rule 2) ──────────────────────
+// WHY. Run once per message, the SDK started Claude Code afresh on every turn
+// and was handed the conversation again each time. harness-serve.mjs starts
+// this once, when the agent wakes, and gives each conversation a session of
+// its own: a Claude Code process with streaming input, which keeps what was
+// said and takes each new message as it comes. One spare process is started
+// ahead (the SDK's prewarm) and claimed by the next new conversation, so a new
+// conversation pays no start either; another spare is started behind it.
+// What the one-shot runner keeps is kept: the same options (optionsFor, with
+// the job folders' root granted), and only the final words as the reply.
+//
+//   startLive(env, { log }) -> { open() -> session, stop(), harness, startedMs }
+//   session.send(prompt, { timeoutMs }) -> { ok, text, errors, steps, tools, firstStepMs }
+
+/** A prompt the SDK reads as a stream: each message pushed, until ended. */
+export function inputQueue() {
+  const items = [];
+  let wake = null;
+  let done = false;
+  return {
+    push(m) { items.push(m); wake?.(); },
+    end() { done = true; wake?.(); },
+    async *[Symbol.asyncIterator]() {
+      for (;;) {
+        while (items.length) yield items.shift();
+        if (done) return;
+        await new Promise((r) => { wake = r; });
+        wake = null;
+      }
+    },
+  };
+}
+
+/** One live session over a Query: a reader that hands each turn's messages to
+ *  the turn waiting for them, until the turn's result. */
+export function liveSession(q, queue, { log = () => {} } = {}) {
+  let current = null;
+  let dead = null;
+  const finish = (why) => {
+    dead = why;
+    if (current) { const c = current; current = null; c.resolve({ ok: false, text: c.seen.length ? finalWords(c.seen) : "", errors: [why], steps: c.steps, tools: c.tools, firstStepMs: c.firstAt ? c.firstAt - c.sent : null }); }
+  };
+  (async () => {
+    try {
+      for await (const m of q) {
+        if (!current) continue;
+        if (m.type === "assistant") {
+          if (!m.parent_tool_use_id) {
+            current.steps += 1;
+            current.firstAt ??= Date.now();
+            for (const b of Array.isArray(m.message?.content) ? m.message.content : []) if (/tool_use$/.test(String(b?.type ?? ""))) current.tools.push(String(b.name ?? "a tool"));
+          }
+          current.seen.push(m);
+        } else if (m.type === "result") {
+          const c = current;
+          current = null;
+          const words = c.seen.length ? finalWords(c.seen) : (typeof m.result === "string" ? m.result.trim() : "");
+          const ok = m.subtype === "success" && !m.is_error;
+          c.resolve({ ok, text: words, errors: ok ? [] : [String(m.subtype ?? "the turn failed")], steps: c.steps, tools: c.tools, firstStepMs: c.firstAt ? c.firstAt - c.sent : null });
+        }
+      }
+      finish("the session ended");
+    } catch (e) {
+      log(`claude-agent-sdk live: a session stopped: ${e?.message ?? e}`);
+      finish(String(e?.message ?? e));
+    }
+  })();
+  return {
+    async send(prompt, { timeoutMs = 900_000 } = {}) {
+      if (dead) return { ok: false, text: "", errors: [dead], steps: 0, tools: [], firstStepMs: null };
+      const turn = new Promise((resolve) => { current = { resolve, seen: [], steps: 0, tools: [], sent: Date.now(), firstAt: null }; });
+      queue.push({ type: "user", message: { role: "user", content: prompt }, parent_tool_use_id: null, session_id: "" });
+      let timer;
+      const late = new Promise((resolve) => { timer = setTimeout(() => resolve(null), timeoutMs); });
+      const r = await Promise.race([turn, late]);
+      clearTimeout(timer);
+      if (r) return r;
+      try { await q.interrupt?.(); } catch { /* gone */ }
+      finish(`the turn did not finish in ${Math.round(timeoutMs / 1000)} s`);
+      return { ok: false, text: "", errors: [dead], steps: 0, tools: [], firstStepMs: null, timedOut: true };
+    },
+    async close() { queue.end(); try { q.close?.(); } catch { /* gone */ } },
+  };
+}
+
+export async function startLive(env, { log = (s) => process.stderr.write(`${s}\n`), sdk = null } = {}) {
+  if (!env.ANTHROPIC_BASE_URL) throw new Error("ANTHROPIC_BASE_URL is not set, so there is no model door to call");
+  const { query, prewarm } = sdk ?? await import("@anthropic-ai/claude-agent-sdk");
+  const options = { ...optionsFor(env), stderr: (d) => process.stderr.write(d) };
+  const began = Date.now();
+  let spare = null;
+  const warm = async () => {
+    if (typeof prewarm !== "function") return null;
+    try { return await prewarm({ options }); } catch (e) { log(`claude-agent-sdk live: no spare process (${e?.message ?? e}); a new conversation starts its own`); return null; }
+  };
+  spare = await warm();
+  const startedMs = Date.now() - began;
+  return {
+    harness: "claude-agent-sdk",
+    startedMs,
+    alive: () => true,
+    async open() {
+      let queue = inputQueue();
+      let q = null;
+      const s = spare;
+      spare = null;
+      if (s) {
+        try {
+          q = s.claim({ prompt: queue, options: { cwd: options.cwd, model: options.model } });
+          await s.claimed;
+        } catch (e) {
+          if (!String(e?.message ?? "").startsWith("option_not_applied")) {
+            log(`claude-agent-sdk live: the spare could not be claimed (${e?.message ?? e}); starting the session afresh`);
+            q = null;
+            queue = inputQueue();
+          }
+        }
+      }
+      if (!q) q = query({ prompt: queue, options });
+      // The next new conversation's spare, started behind this one.
+      void warm().then((n) => { if (spare) n?.close?.(); else spare = n; });
+      return liveSession(q, queue, { log });
+    },
+    stop() { try { spare?.close?.(); } catch { /* gone */ } spare = null; },
+  };
+}
+
 async function main() {
   const prompt = process.argv[2] ?? "";
   if (!prompt) { process.stderr.write("claude-agent-sdk-run: no prompt; the runner passes the framed message as the one argument\n"); process.exit(3); }

@@ -18,7 +18,7 @@ import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  answerOne, commandArgv, exitCodeOf, fill, fillBody, fillPath, homeOf, mediaTypeOf, messageFiles, readAnswers, redact, serverEnv, threadOf, updateText,
+  answerOne, commandArgv, conversationKey, exitCodeOf, fill, fillBody, fillPath, homeOf, mediaTypeOf, messageFiles, readAnswers, redact, serverEnv, threadOf, updateText, warm,
 } from "../http-agent.mjs";
 import { tmp } from "./helpers.mjs";
 
@@ -316,6 +316,37 @@ test("a first message is unchanged: no conversation in the job folder and none i
   assert.equal(r.status, "answered");
   assert.ok(!existsSync(join(j.jobDir, "conversation.json")));
   assert.equal(j.events().find((e) => e.event === "ask").conversation, null);
+});
+
+test("every message names its conversation under answers.session: the host's key, the sender and the context together", async () => {
+  const j = await job({ answers: { session: "session" }, message: { context_id: "ctx-9" } });
+  const r = await answerOne({ ...j.env, MESH_THREAD_KEY: "peer:USENDER|ctx:ctx-9" }, { pollMs: 50 });
+  j.remember();
+  assert.equal(r.status, "answered", r.reply);
+  assert.equal(j.events().find((e) => e.event === "ask").session, "peer:USENDER|ctx:ctx-9");
+  // With no thread key from the host, the same key is made from the message.
+  assert.equal(conversationKey({}, { from: "USENDER", context_id: "ctx-9" }), "peer:USENDER|ctx:ctx-9");
+  assert.equal(conversationKey({}, { from: "USENDER" }), "");
+});
+
+test("an agent whose answers name no session is sent none", async () => {
+  const j = await job({ message: { context_id: "ctx-9" } });
+  await answerOne({ ...j.env, MESH_THREAD_KEY: "peer:USENDER|ctx:ctx-9" }, { pollMs: 50 });
+  j.remember();
+  assert.equal(j.events().find((e) => e.event === "ask").session, null);
+});
+
+test("--warm starts the agent's own server with no message, and a second warm finds it up", async () => {
+  const j = await job();
+  const env = { ...j.env };
+  delete env.MESH_JOB_DIR;
+  delete env.MESH_MESSAGE_FILE;
+  const first = await warm(env);
+  j.remember();
+  assert.equal(first.started, true);
+  const again = await warm(env);
+  assert.equal(again.started, false);
+  assert.equal(j.events().filter((e) => e.event === "start").length, 1);
 });
 
 test("a conversation over the limit is refused in words and nothing is asked", async () => {

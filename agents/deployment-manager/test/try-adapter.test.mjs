@@ -146,6 +146,10 @@ test("answers is read by the spec's rules, and refused in words", () => {
   assert.ok(!("conversation" in a) && !("asks" in a), "an agent that names neither reads as it did");
   bad({ conversation: "the conversation" }, /conversation is a field name/);
   bad({ asks: 7 }, /asks is a field name/);
+  // The conversation's key, for a server that keeps a live session per conversation: a field name, optional.
+  assert.equal(readAnswers({ ...ANSWERS, session: "session" }).session, "session");
+  assert.ok(!("session" in a), "an agent that names no session reads as it did");
+  bad({ session: "a session" }, /session is a field name/);
   bad({ over: "grpc" }, /over is "http"/);
   for (const port of [8080, 8790, 80, 70000, "8081"]) bad({ port }, /port is 1024 to 65535, and never 8080/);
   bad({ start: "design-agent serve" }, /start is null for the image's own command, or its argv/);
@@ -465,7 +469,7 @@ test("a harness try is built on the harness's image from the catalogue, with the
   assert.equal(ins.harness.name, "claude-agent-sdk");
   const catalogue = readFileSync(join(IMAGE, "bases", "tenant-harnesses.json"), "utf8");
   const layer = readLayer(ins, { settings: T, readFile: (p) => (p.endsWith("tenant-harnesses.json") ? catalogue : layerFiles()[Object.keys(layerFiles()).find((k) => p.endsWith(k.split("/").pop())) ?? ""] ?? "x") });
-  assert.equal(layer.harness, "us-east1-docker.pkg.dev/example-tenants/tries/harness-claude-agent-sdk:0.3.323-5");
+  assert.equal(layer.harness, "us-east1-docker.pkg.dev/example-tenants/tries/harness-claude-agent-sdk:0.3.323-6");
   const cfg = buildConfig(ins, resourcesFor(ins).image, null, layer);
   assert.ok(!JSON.stringify(cfg.steps).includes("$"), "no dollar sign in any step");
   // The harness's files are carried in before the first build, which reads the written Dockerfile.
@@ -476,7 +480,7 @@ test("a harness try is built on the harness's image from the catalogue, with the
   }
   const got = Object.fromEntries(Object.entries(parts).map(([k, v]) => [k, gunzipSync(Buffer.from(v.join(""), "base64")).toString("utf8")]));
   assert.deepEqual(Object.keys(got).sort(), ["Dockerfile", "mcp.json", "plugin.json"]);
-  assert.match(got.Dockerfile, /^FROM us-east1-docker\.pkg\.dev\/example-tenants\/tries\/harness-claude-agent-sdk:0\.3\.323-5$/m);
+  assert.match(got.Dockerfile, /^FROM us-east1-docker\.pkg\.dev\/example-tenants\/tries\/harness-claude-agent-sdk:0\.3\.323-6$/m);
   assert.match(got.Dockerfile, /^COPY \["skills\/ai-sdk", "\/opt\/agent\/plugin\/skills\/ai-sdk"\]$/m);
   assert.match(got.Dockerfile, /^COPY \["\.agentmesh-harness\/mcp\.json", "\/opt\/agent\/plugin\/mcp\.json"\]$/m);
   assert.ok(!/hooks/.test(got.Dockerfile), "no hooks are copied");

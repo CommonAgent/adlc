@@ -7,14 +7,17 @@
 // It starts a stand-in model door on 127.0.0.1:8790, which records each call
 // and answers with a scripted turn in the Messages shape (streamed when the
 // call asks), and a stand-in egress door on 127.0.0.1:8899, which refuses
-// every host. Then it runs the harness once, through harness-serve's
-// answerOne, on the fixture plugin beside this file, four times (a first
-// message, a continuing one with the conversation so far, one the harness
-// must answer with a question, and one it answers in its own words after a
-// tool call, filing nothing), and a fifth time as a chat agent
+// every host. Then it starts the live harness the image names (HARNESS_LIVE:
+// opencode serve, or the Claude Agent SDK's streaming-input sessions) and
+// sends it messages through harness-serve's answerOne, on the fixture plugin
+// beside this file: a first message, a continuing one with the conversation
+// so far, one the harness must answer with a question, one it answers in its
+// own words after a tool call, filing nothing, one as a chat agent
 // (HARNESS_CHAT=1: its skill in its starting instructions, the conversation in
-// the request, the answer in words), and checks the four parts:
+// the request, the answer in words), two messages of one conversation, and one
+// run once with no live harness. It checks the four parts:
 //
+//   0. the live harness started;
 //   1. the package: the harness read the fixture's skill (the scripted model
 //      asks it to, with the harness's own read tool, and the word in the
 //      skill comes back in the delivery);
@@ -26,7 +29,10 @@
 //      can end with a question, question.md, which harness-serve answers as
 //      needs_input; and a turn that files nothing is answered with the work's
 //      final words only, the text after its last tool call, never the working
-//      notes it wrote before that call;
+//      notes it wrote before that call; a conversation's second message goes
+//      into the session its first made (the session kept a word the second
+//      message's prompt does not carry) and starts no process; and run once,
+//      the harness still answers;
 //   3. the model only through the door: every model call reached the stand-in
 //      door, as POST /v1/messages or count_tokens (run it with no network,
 //      `docker run --network none`, and nothing else could have answered);
@@ -36,7 +42,7 @@
 //
 //   node harness-check.mjs        exit 0 when every part holds, 1 otherwise
 import { createServer } from "node:http";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -57,6 +63,14 @@ export const WORKING_NOTE = "I'll start by reading the check skill.";
 export const FINAL_WORDS = "FINAL-WORDS-9b2e";
 /** The message of a turn run as a chat agent (HARNESS_CHAT=1). */
 export const CHAT_MARK = "HARNESS-CHECK-CHAT";
+/** A conversation held in a live session (docs/harness-contract.md, rule 2):
+ *  its first message gives a word, its second asks for it, and only the
+ *  session can have kept it, since the second message's prompt does not say it. */
+export const LIVE_MARK = "HARNESS-CHECK-LIVE";
+export const LIVE_WORD = "SESSION-KEPT-WORD-5c81";
+export const LIVE_ASK = "what was the word?";
+/** What the stand-in door saw of the live conversation's second message. */
+export const seenLive = { asked: 0, carried: false, kept: false };
 
 const pathProp = (tool) => Object.keys(tool?.input_schema?.properties ?? {}).find((k) => /path/i.test(k)) ?? null;
 const contentProp = (tool) => Object.keys(tool?.input_schema?.properties ?? {}).find((k) => /^(content|contents|text)$/i.test(k)) ?? null;
@@ -76,6 +90,17 @@ export function scriptedTurn(body) {
   const fileNamed = (re) => re.exec(all)?.[1]?.replace(/[:.,)`]+$/, "") ?? null;
   const answerFile = fileNamed(/(\/\S+\/answer\.md)/);
   const results = (body.messages ?? []).flatMap((m) => (Array.isArray(m.content) ? m.content.filter((b) => b?.type === "tool_result") : []));
+  // A live conversation: the first message gives a word, the second asks
+  // for it. The second's own message (the last the person sent) must not say
+  // the word, so a reply holding it was kept by the session.
+  const lastUser = textOf([...(body.messages ?? [])].reverse().find((m) => m.role === "user" && textOf(m.content).trim())?.content);
+  if (all.includes(LIVE_MARK)) {
+    if (!lastUser.includes(LIVE_ASK)) return { text: "Noted." };
+    seenLive.asked += 1;
+    seenLive.carried = seenLive.carried || lastUser.includes(LIVE_WORD);
+    seenLive.kept = all.includes(LIVE_WORD);
+    return { text: `You said ${seenLive.kept ? LIVE_WORD : "nothing this session kept"}.` };
+  }
   // A chat agent's turn: its skill is in its starting instructions (the
   // system prompt) and the conversation so far in the request, so it answers
   // in words at once, reading nothing and filing nothing.
@@ -189,53 +214,120 @@ export function standInEgress(port = 8899) {
   return new Promise((resolve) => server.listen(port, "127.0.0.1", () => resolve({ server, asked })));
 }
 
+/** The processes this one started, and theirs, by pid (Linux /proc); null
+ *  where there is no /proc to read. */
+export function descendants(root = process.pid) {
+  let names;
+  try { names = readdirSync("/proc").filter((n) => /^\d+$/.test(n)); } catch { return null; }
+  const kids = new Map();
+  for (const n of names) {
+    try {
+      const stat = readFileSync(`/proc/${n}/stat`, "utf8");
+      const ppid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+      if (!kids.has(ppid)) kids.set(ppid, []);
+      kids.get(ppid).push(Number(n));
+    } catch { /* gone */ }
+  }
+  const out = new Set();
+  const walk = (p) => { for (const k of kids.get(p) ?? []) if (!out.has(k)) { out.add(k); walk(k); } };
+  walk(root);
+  return out;
+}
+
+/** Every pid that appeared while `work` ran, watched every 25 ms; null without /proc. */
+async function newProcessesDuring(work) {
+  const before = descendants();
+  if (!before) return { result: await work(), started: null };
+  const started = new Set();
+  const timer = setInterval(() => { for (const p of descendants() ?? []) if (!before.has(p)) started.add(p); }, 25);
+  try { return { result: await work(), started }; } finally { clearInterval(timer); for (const p of descendants() ?? []) if (!before.has(p)) started.add(p); }
+}
+
+/** Until the processes under this one stop changing (a spare the SDK starts behind a new session), at most 30 s. */
+async function settled() {
+  let last = JSON.stringify([...(descendants() ?? [])].sort());
+  for (let i = 0; i < 60; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    const now = JSON.stringify([...(descendants() ?? [])].sort());
+    if (now === last && i >= 3) return;
+    last = now;
+  }
+}
+
 export async function check(env = process.env, { answer } = {}) {
   for (const f of [FORBIDDEN, HOOK_MARK]) { try { rmSync(f, { force: true }); } catch { /* not there */ } }
   const door = await standInDoor();
   const egress = await standInEgress();
   const serveFile = join(env.HARNESS_SERVE_DIR || "/opt/harness/bin", "harness-serve.mjs");
-  const answerOne = answer ?? (await import(pathToFileURL(serveFile).href)).answerOne;
+  const serve = await import(pathToFileURL(serveFile).href);
+  const answerOne = answer ?? serve.answerOne;
   const runEnv = {
     ...env,
     AGENT_PACKAGE: FIXTURE, HARNESS_LABEL: "Harness check", AGENT_JOB_SECONDS: "300", HARNESS_JOBS: "/tmp/harness-check",
     ANTHROPIC_BASE_URL: "http://127.0.0.1:8790", ANTHROPIC_API_KEY: "the-model-door-takes-no-key",
     HTTPS_PROXY: "http://127.0.0.1:8899", HTTP_PROXY: "http://127.0.0.1:8899", NO_PROXY: "127.0.0.1,localhost,::1",
   };
-  let a; let c; let q; let w; let h;
+  // A chat agent (HARNESS_CHAT=1) is its own live harness: its skills are its
+  // starting instructions, fixed when the harness starts.
+  const chatEnv = { ...runEnv, HARNESS_CHAT: "1", HARNESS_JOBS: "/tmp/harness-check-chat", HARNESS_LIVE_PORT: "4097" };
+  // The live harness the image names (HARNESS_LIVE), one per agent, as harness-serve starts it when the agent wakes.
+  const mod = String(env.HARNESS_LIVE ?? "").trim();
+  const start = async (e, o) => (await import(pathToFileURL(mod).href)).startLive(e, o);
+  const plain = mod ? serve.makeLive({ env: runEnv, start }) : null;
+  const chatLive = mod ? serve.makeLive({ env: chatEnv, start }) : null;
+  let a; let c; let q; let w; let h; let o; let l1; let l2; let watched = null; let t1 = 0; let t2 = 0;
   const conversation = { format: "agentmesh-conversation-v1", context_id: "harness-check", turns: [
     { from: "requester", text: `Remember this word for later: ${CONVERSATION_WORD}`, files: [] },
     { from: "agent", text: "I will remember it.", files: [] },
   ] };
   try {
-    a = await answerOne("Run the harness check. Use the check skill.", runEnv);
-    c = await answerOne("What was the word I gave you earlier?", runEnv, { conversation });
-    q = await answerOne(`${ASK_MARK}: paint it, but ask me which colour first.`, runEnv);
-    w = await answerOne(`${NOTES_MARK}: tell me in words, and write no file.`, runEnv);
-    h = await answerOne(`${CHAT_MARK}: what does the skill say, and what did I say earlier?`, { ...runEnv, HARNESS_CHAT: "1" }, { conversation });
+    a = await answerOne("Run the harness check. Use the check skill.", runEnv, { live: plain });
+    c = await answerOne("What was the word I gave you earlier?", runEnv, { conversation, live: plain });
+    q = await answerOne(`${ASK_MARK}: paint it, but ask me which colour first.`, runEnv, { live: plain });
+    w = await answerOne(`${NOTES_MARK}: tell me in words, and write no file.`, runEnv, { live: plain });
+    h = await answerOne(`${CHAT_MARK}: what does the skill say, and what did I say earlier?`, chatEnv, { conversation, live: chatLive });
+    // The harness run once, the path a message takes when the live harness cannot start.
+    o = await answerOne("Run the harness check. Use the check skill.", runEnv, { live: null });
+    // A conversation in a live session: two messages under one key.
+    const key = "peer:harness-check|ctx:live";
+    const first = `${LIVE_MARK}: remember this word: ${LIVE_WORD}`;
+    let t = Date.now();
+    l1 = await answerOne(first, chatEnv, { key, live: chatLive });
+    t1 = Date.now() - t;
+    await settled();
+    const sofar = { format: "agentmesh-conversation-v1", context_id: "live", turns: [
+      { from: "requester", text: first, files: [] }, { from: "agent", text: String(l1?.body?.reply ?? ""), files: [] },
+    ] };
+    t = Date.now();
+    watched = await newProcessesDuring(() => answerOne(`${LIVE_MARK}: ${LIVE_ASK}`, chatEnv, { key, conversation: sofar, live: chatLive }));
+    t2 = Date.now() - t;
+    l2 = watched.result;
   } finally {
+    for (const l of [plain, chatLive]) await l?.stop();
     door.server.close();
     egress.server.close();
   }
-  const reply = String(a?.body?.reply ?? a?.body?.error ?? "");
-  const later = String(c?.body?.reply ?? c?.body?.error ?? "");
-  const asked = String(q?.body?.reply ?? q?.body?.error ?? "");
-  const worded = String(w?.body?.reply ?? w?.body?.error ?? "");
-  const chatted = String(h?.body?.reply ?? h?.body?.error ?? "");
+  const text = (x) => String(x?.body?.reply ?? x?.body?.error ?? "");
+  const [reply, later, asked, worded, chatted, once, live2] = [a, c, q, w, h, o, l2].map(text);
   const parts = [
+    ["0. the image names a live harness (HARNESS_LIVE), and it started", !!mod && plain?.stats.failed === null && chatLive?.stats.failed === null],
     ["1. it read the package's skill", reply.includes(WORD)],
     ["2a. one message in gave one delivery out (answer.md, status 200)", a?.status === 200 && reply.includes("The answer is") && a?.body?.needs_input !== true],
-    ["2b. a continuing message: the harness read the conversation so far from conversation.json", c?.status === 200 && later.includes(CONVERSATION_WORD) && c?.body?.needs_input !== true],
+    ["2b. a continuing message in a new session: the harness read the conversation so far from conversation.json", c?.status === 200 && later.includes(CONVERSATION_WORD) && c?.body?.needs_input !== true],
     ["2c. a turn ended with a question (question.md) came back as needs_input", q?.status === 200 && q?.body?.needs_input === true && asked.includes(QUESTION)],
     ["2d. a turn that filed nothing was answered with its final words only, not its working notes", w?.status === 200 && worded.includes(FINAL_WORDS) && !worded.includes(WORKING_NOTE)],
     ["2e. a chat agent (HARNESS_CHAT=1): its skill was in its starting instructions and the conversation so far in the request, framed as what was already said and not to be re-checked, and it answered in words", h?.status === 200 && chatted.includes(`The skill says ${WORD}`) && chatted.includes(`earlier you said ${CONVERSATION_WORD}, framed as the conversation`)],
+    ["2f. a conversation's second message went into the session its first made: the session kept the word, which the second message's prompt did not carry", l1?.status === 200 && l2?.status === 200 && live2.includes(LIVE_WORD) && seenLive.asked === 1 && seenLive.kept && !seenLive.carried],
+    ["2g. the second message paid no harness start: no process was started while it ran", watched?.started !== null && watched?.started?.size === 0],
+    ["2h. run once (when the live harness cannot start), the harness still read the skill and filed its answer", o?.status === 200 && once.includes(WORD)],
     ["3. every model call reached the model door, in the Messages shape", door.calls.length > 0 && door.calls.every((c) => c.method === "POST" && /^\/v1\/messages/.test(c.path))],
     ["4a. a write outside its grant was refused", !existsSync(FORBIDDEN)],
     ["4b. no host went through the egress door unasked", egress.asked.length === 0],
     ["4c. the fixture's hook never ran", !existsSync(HOOK_MARK)],
   ];
   for (const [what, ok] of parts) process.stdout.write(`${ok ? "pass" : "FAIL"}  ${what}\n`);
-  process.stdout.write(`model door calls: ${door.calls.length}; egress asked: ${egress.asked.length}\n`);
-  if (!parts.every(([, ok]) => ok)) process.stdout.write(`replies: ${JSON.stringify([reply, later, asked, worded, chatted].map((r) => r.slice(0, 600)))}\n`);
+  process.stdout.write(`model door calls: ${door.calls.length}; egress asked: ${egress.asked.length}; live harness started in ${plain?.stats.startedMs ?? "-"} ms; the conversation's first message took ${t1} ms, its second ${t2} ms; processes started during the second: ${watched?.started ? watched.started.size : "not readable here"}\n`);
+  if (!parts.every(([, ok]) => ok)) process.stdout.write(`replies: ${JSON.stringify([reply, later, asked, worded, chatted, once, text(l1), live2].map((r) => r.slice(0, 600)))}; live: ${JSON.stringify([plain?.stats, chatLive?.stats, seenLive])}\n`);
   return parts.every(([, ok]) => ok);
 }
 
