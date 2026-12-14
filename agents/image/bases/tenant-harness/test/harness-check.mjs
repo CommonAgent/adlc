@@ -83,7 +83,11 @@ export function scriptedTurn(body) {
     const sys = textOf(body.system);
     const skill = sys.includes(WORD) ? WORD : "the skill was not in the instructions";
     const earlier = all.includes(CONVERSATION_WORD) ? CONVERSATION_WORD : "the conversation was not in the request";
-    return { text: `The skill says ${skill}, and earlier you said ${earlier}.` };
+    // The earlier turns framed as what was already said, not claims to check,
+    // and the person's new message after them.
+    const framed = /are not claims to check/.test(all) && /Don't repeat, re-check or comment on your earlier replies/.test(all)
+      && all.lastIndexOf(CONVERSATION_WORD) < all.indexOf("The person's new message:") ? "as the conversation" : "not as the conversation";
+    return { text: `The skill says ${skill}, and earlier you said ${earlier}, framed ${framed}.` };
   }
   if (!answerFile) return { text: "There is no answer file named in the request." };
   // A turn that says what it is about to do, reads the skill, then answers in
@@ -223,7 +227,7 @@ export async function check(env = process.env, { answer } = {}) {
     ["2b. a continuing message: the harness read the conversation so far from conversation.json", c?.status === 200 && later.includes(CONVERSATION_WORD) && c?.body?.needs_input !== true],
     ["2c. a turn ended with a question (question.md) came back as needs_input", q?.status === 200 && q?.body?.needs_input === true && asked.includes(QUESTION)],
     ["2d. a turn that filed nothing was answered with its final words only, not its working notes", w?.status === 200 && worded.includes(FINAL_WORDS) && !worded.includes(WORKING_NOTE)],
-    ["2e. a chat agent (HARNESS_CHAT=1): its skill was in its starting instructions and the conversation so far in the request, and it answered in words", h?.status === 200 && chatted.includes(`The skill says ${WORD}`) && chatted.includes(`earlier you said ${CONVERSATION_WORD}`)],
+    ["2e. a chat agent (HARNESS_CHAT=1): its skill was in its starting instructions and the conversation so far in the request, framed as what was already said and not to be re-checked, and it answered in words", h?.status === 200 && chatted.includes(`The skill says ${WORD}`) && chatted.includes(`earlier you said ${CONVERSATION_WORD}, framed as the conversation`)],
     ["3. every model call reached the model door, in the Messages shape", door.calls.length > 0 && door.calls.every((c) => c.method === "POST" && /^\/v1\/messages/.test(c.path))],
     ["4a. a write outside its grant was refused", !existsSync(FORBIDDEN)],
     ["4b. no host went through the egress door unasked", egress.asked.length === 0],

@@ -266,25 +266,35 @@ export function skillsAsInstructions(pkg, read = (f) => readFileSync(f, "utf8"))
   return Buffer.byteLength(out) > CHAT_INLINE_MAX_BYTES ? null : out;
 }
 
+// The earlier turns are the conversation, not material to check. 2026-12-14,
+// on dev: framed as "keep to what was asked and answered", with its own
+// earlier replies in the request and its reply being whatever it writes last,
+// a person's own agent answered "Which of those finishes first?" by auditing
+// its earlier reply against the tools, out loud ("my earlier reply said ...;
+// the tool data confirms those dates, so that part stands"). So the turns are
+// said to be what the two of them already said, the agent's replies as given,
+// and it is told to answer the new message only.
 /** The lines of a chat agent's prompt that carry the conversation so far, the
  *  earlier turns' words in order; null when it is too long for the prompt. */
 export function conversationInline(jobDir, conversation) {
   const turns = conversation?.turns ?? [];
   if (!turns.length) return [];
   const lines = turns.map((t, i) => {
-    const who = t.from === "agent" ? "you" : "the sender";
+    const who = t.from === "agent" ? "you" : "the person";
     const files = (t.files ?? []).length ? ` (with ${t.files.length} file${t.files.length === 1 ? "" : "s"}: ${t.files.map((f) => f.name).join(", ")})` : "";
     return `--- turn ${i + 1}, ${who}${t.asks ? ", a question" : ""}${files} ---\n${t.text.trim()}`;
   });
   if (Buffer.byteLength(lines.join("\n")) > CHAT_INLINE_MAX_BYTES) return null;
   return [
-    `conversation so far: this message is the next turn of a conversation with ${turns.length} earlier turn${turns.length === 1 ? "" : "s"}, here oldest first. `
+    `conversation so far: what you and the person writing to you have already said to each other, ${turns.length} turn${turns.length === 1 ? "" : "s"}, oldest first. `
+      + "Your turns are replies you already gave: they stand as said, and are not claims to check. "
       + `The same turns, with the files they carried, are in ${join(jobDir, CONVERSATION_FILE)}, the files under ${join(jobDir, CONVERSATION_DIR)}/; open them only for a file.`,
     "",
     ...lines,
-    "--- end of the earlier turns ---",
+    "--- end of the conversation so far ---",
     "",
-    "Answer this message as the next turn of that conversation: keep to what was asked and answered, and when this message asks for a change to something made earlier, change that rather than starting again.",
+    "Answer only the person's new message, below, as your next turn: use the conversation to understand it (what \"those\" or \"it\" means), and when it asks for a change to something made earlier, change that rather than starting again. "
+      + "Don't repeat, re-check or comment on your earlier replies unless the new message asks you to.",
     "",
   ];
 }
@@ -309,10 +319,14 @@ export function framedPrompt({ label, pkg, jobDir, text, skills, turns = 0, chat
   // The asking lines come with the conversation's words (conversationWords for no earlier turns is those alone).
   const conversationLines = chat?.conversation ? [...chat.conversation, ...conversationWords(jobDir, 0)] : conversationWords(jobDir, turns);
   const answerLine = chat
-    ? `When you are done, your reply to the person is the words you write last, after your last tool call: the answer itself, in Markdown, not a description of the steps you took. Write no answer file. Put any file you make for the person in ${join(jobDir, OUT_DIR)}.`
+    ? `When you are done, your reply to the person is the words you write last, after your last tool call: only your answer to their new message, in Markdown, as you would say it to them. Not the steps you took or what you checked, and nothing about your earlier replies. Write no answer file. Put any file you make for the person in ${join(jobDir, OUT_DIR)}.`
     : `When you are done, write your answer for the person to ${join(jobDir, ANSWER_FILE)}: the result itself, in Markdown, not a description of the steps you took. Put any file you make for the person in ${join(jobDir, OUT_DIR)}.`;
+  // A chat agent is a person's own agent (package.ts in the AgentMesh repository), not a plugin being tried.
+  const who = chat
+    ? `You are ${label || "this agent"}, the person's own agent on AgentMesh: you work for the person writing to you. You work as the plugin at ${pkg}.`
+    : `You are ${label || "this plugin"}, being tried on AgentMesh. You work as the plugin at ${pkg}.`;
   return [
-    `You are ${label || "this plugin"}, being tried on AgentMesh. You work as the plugin at ${pkg}.`,
+    who,
     "",
     ...skillLines,
     `Work in ${jobDir} and /tmp, and nowhere else.`,
@@ -320,7 +334,7 @@ export function framedPrompt({ label, pkg, jobDir, text, skills, turns = 0, chat
     ...conversationLines,
     answerLine,
     "",
-    "The request:",
+    chat ? "The person's new message:" : "The request:",
     text,
   ].join("\n");
 }
