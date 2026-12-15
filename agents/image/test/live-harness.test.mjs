@@ -208,18 +208,40 @@ test("Claude Agent SDK: one session takes each message as it comes, and each tur
 
 // ── waking: the network first, then the first conversation's session ─────
 
-test("the live harness waits for the tenant host's word on the network; with no word, nothing waits", async () => {
+/** The test's clock moved on a step at a time, each step's work done before the next (no reading of the machine's clock against a timer). */
+async function advance(t, ms, step) {
+  for (let gone = 0; gone < ms; gone += step) {
+    t.mock.timers.tick(step);
+    await new Promise((r) => setImmediate(r));
+  }
+}
+/** Until something has happened, however long that takes (the test's own timeout bounds it). */
+async function until(happened) {
+  while (!happened()) await new Promise((r) => setImmediate(r));
+}
+
+test("the live harness waits for the tenant host's word on the network; with no word, nothing waits", async (t) => {
   const dir = tmp("network-");
   const file = join(dir, "agentmesh-network.json");
   assert.deepEqual((await networkUp({ file })).up, null, "no tenant host: no wait");
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   writeFileSync(file, JSON.stringify({ waiting: true }));
-  setTimeout(() => writeFileSync(file, JSON.stringify({ waiting: false, reached: true, ms: 900, tries: 4 })), 150);
-  const n = await networkUp({ file, everyMs: 20 });
-  assert.equal(n.up, true);
-  assert.ok(n.waitedMs >= 140, `it waited for the word (${n.waitedMs} ms)`);
+  let n = null;
+  const said = networkUp({ file, everyMs: 20 }).then((x) => { n = x; });
+  await advance(t, 140, 20);
+  assert.equal(n, null, "still waiting while the host says it is");
+  writeFileSync(file, JSON.stringify({ waiting: false, reached: true, ms: 900, tries: 4 }));
+  await advance(t, 20, 20);
+  await said;
+  assert.deepEqual(n, { up: true, waitedMs: 160 }, "it went on at its next look after the word");
   writeFileSync(file, JSON.stringify({ waiting: true }));
-  const gaveUp = await networkUp({ file, everyMs: 20, waitMs: 100 });
-  assert.equal(gaveUp.up, false, "a host that never says goes on after the wait");
+  let gaveUp = null;
+  const silent = networkUp({ file, everyMs: 20, waitMs: 100 }).then((x) => { gaveUp = x; });
+  await advance(t, 80, 20);
+  assert.equal(gaveUp, null);
+  await advance(t, 20, 20);
+  await silent;
+  assert.deepEqual(gaveUp, { up: false, waitedMs: 100 }, "a host that never says goes on after the wait");
 });
 
 test("makeLive hands the start the network to wait on, and a turn says where its time went in numbers only", async () => {
@@ -266,7 +288,7 @@ async function fakeOpencode() {
 
 const opencodeEnv = { AGENT_MODEL: "model-gateway/house-stack", MODEL_PROTOCOL: "anthropic-messages", MODEL_ENDPOINT: "http://127.0.0.1:8790", AGENT_HOME: tmp("oc-home-") };
 
-test("opencode: the first conversation's session and opencode's lazy parts are made as it wakes, once the network is up; the first open takes that session", async () => {
+test("opencode: the first conversation's session and opencode's lazy parts are made as it wakes, once the network is up; the first open takes that session", { timeout: 20_000 }, async () => {
   const oc = await fakeOpencode();
   let up;
   const network = new Promise((r) => { up = r; });
@@ -276,7 +298,7 @@ test("opencode: the first conversation's session and opencode's lazy parts are m
   up({ up: true, waitedMs: 1 });
   const first = await h.open({ title: "conversation" });
   assert.equal(first.id, "ses_1", "the session made ahead");
-  for (let i = 0; i < 50 && h.warm.ms === null; i++) await new Promise((r) => setTimeout(r, 20));
+  await until(() => h.warm.ms !== null);
   for (const p of warmReads(modelOf(opencodeEnv))) assert.ok(oc.asked.includes(`GET ${p}`), `read ${p} while waking`);
   assert.ok(warmReads(modelOf(opencodeEnv)).includes("/mcp") && warmReads(modelOf(opencodeEnv)).some((p) => p.startsWith("/find/file")));
   assert.equal(h.warm.reads, warmReads(modelOf(opencodeEnv)).length);
