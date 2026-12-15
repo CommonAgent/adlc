@@ -631,7 +631,8 @@ test("a mesh that takes no connection is given up on after the cap, and nothing 
   const log = { asked: 0, dropped: 0 };
   const r = await reachable("10.255.255.1", 4443, { everyMs: 50, tryMs: 1000, capMs: 400, connect: unanswered(log) });
   assert.equal(r.ok, false);
-  assert.ok(r.ms >= 400 && r.ms < 1000);
+  // A timer may fire a millisecond before Date.now() says its time is up (CI, 2026-12-15: 399 ms).
+  assert.ok(r.ms >= 390 && r.ms < 1000, `gave up at the cap (${r.ms} ms)`);
   assert.equal(log.dropped, log.asked);
 });
 
