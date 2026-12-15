@@ -284,14 +284,14 @@ test("Code passes when the suite passes, every script is noticed blanked, the pa
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("an agent people start that does each message alone does not pass Code, and is told to use the shared follow-up module", async () => {
+test("an agent people start that does each message alone does not pass Code, and is told to use the shared turn step", async () => {
   const dir = await codeFolder();
   try {
     writeFileSync(join(dir, "scripts", "topic-digest.mjs"), SCRIPT);
     const p = codeProblems(dir, null, { packer: accepts });
     assert.equal(p.length, 1, p.join("\n"));
     assert.match(p[0], /^hn-digest \(topic-digest\) ignores a follow-up: asked "Make it shorter, and keep the rest as it was\." after answering "A first piece of work for the Quillmere team: Topic digest", it answered "A digest about Make it shorter/);
-    assert.match(p[0], /Copy \.adlc\/follow-up\.mjs into scripts\/ as it stands and import it/);
+    assert.match(p[0], /copy \.adlc\/turn-step\.mjs into scripts\/ as it stands and import it/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

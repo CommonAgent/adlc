@@ -167,8 +167,10 @@ only runs inside AgentMesh today.
   against `known-addresses.json`, the addresses written before the check,
   which only shrinks. `follow-ups.mjs` runs an agent people start as the
   turn after a first request and its answer, every call out answered
-  locally, and fails it when the earlier request never reaches its work; the
-  ADLC plugin's Code gate runs it on every build.
+  locally (the model's decision by a stand-in), and fails it when the
+  earlier request never reaches its work, or when it works on a message it
+  should have asked about; the ADLC plugin's Code gate runs it on every
+  build.
 
 A package reaches its model through one shared caller,
 `agents/package-maker/shared/model-caller.mjs`, copied byte for byte into each
@@ -176,12 +178,13 @@ package that calls a model. It reads `MODEL_NAME`, `MODEL_ENDPOINT`,
 `MODEL_KEY` and `MODEL_PROTOCOL` from what the install places;
 [host/README.md](host/README.md#the-model-settings) says what a host sets.
 
-A package that people talk to reads a follow-up through one shared module,
-`agents/package-maker/shared/follow-up.mjs`, copied byte for byte into its
-`scripts/`. It reads the turn context (the room's conversation, and the
-agent's own earlier exchanges as `conversation.json`) and says whether a
-message changes the last output, asks for something new, asks about it, or is
-thanks or a status question, by fixed rules and no model.
+A package that people talk to takes each message through one shared turn
+step, `agents/package-maker/shared/turn-step.mjs`, copied byte for byte into
+its `scripts/`. The agent's own model decides what the message asks, once
+per message, from the room's conversation, the agent's earlier outputs and
+its skills: run a skill with everything asked so far merged in, answer in
+words, or ask one question back. The code only checks the choice against the
+skill list; a process step and a one-off message make no call.
 
 ## Running the tests
 
@@ -196,7 +199,7 @@ done
 node --test agents/conformance-checker/test/*.test.mjs
 (cd agents/deployment-manager && python3 -m unittest discover -p "test_*.py" && node --test "test/*.test.mjs")
 node --test "agents/image/test/*.test.mjs"
-(cd agents/package-maker && node --test connection.test.mjs request.test.mjs model-caller.test.mjs follow-up.test.mjs)
+(cd agents/package-maker && node --test connection.test.mjs request.test.mjs model-caller.test.mjs turn-step.test.mjs)
 node --test host/test/*.test.mjs
 node checks/addresses.mjs && node checks/follow-ups.mjs --self-test && node --test checks/test/*.test.mjs
 node plugin/sync.mjs --check && node --test plugin/test/*.test.mjs

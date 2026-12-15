@@ -1,48 +1,50 @@
 // Whether an agent a person can talk to takes a follow-up.
 //
-// In a work room every message is a new job, and the platform hands each one
-// the turn context: the room's conversation as room-conversation.md, and the
-// agent's own earlier exchanges there as conversation.json (the harness
-// contract's agentmesh-conversation-v1), with the files it delivered. An
-// agent that reads only the newest message cannot take "make it shorter",
-// "only from the last week" or "what's the third one about?": it does the
-// words of the follow-up as a new request, or refuses them. Media Maker and
-// Web searcher did, until December 2026.
+// In a work room every message is a new job, and each one comes with the
+// room's conversation (room-conversation.md): everything said there, with who
+// said it and what each attached. An agent that reads only the newest message
+// cannot take "make it shorter", "only from the last week" or "what's the
+// third one about?": it does the words of the follow-up as a new request.
+// Media Maker and Web searcher did, until December 2026. What a message asks
+// is the agent's model's call (the turn step, agents/package-maker/shared/
+// turn-step.mjs): run a skill with everything asked so far merged in, answer
+// in words, or ask one question back.
 //
 // The check, one agent at a time: the offering a work room sends messages to
 // (the one that works as a conversation, else the first, as the platform
 // picks it) is run the way the host runs it, as the next turn after a first
 // request and the agent's answer to it. The first request is the offering's
 // own example with a mark in it (the word Quillmere, which nothing else
-// says), and the earlier answer carries a file of the offering's first
-// output kind, with the mark in it too. The files the example gives (a
-// document, a deck) come with the follow-up, as a room's drive sends them
-// again with every message. The follow-up is "Make it shorter, and keep the
-// rest as it was." The agent takes the follow-up when the mark
-// reaches its work: a call it makes out (a model, a search), its reply, or
-// what it delivers. An agent that does the follow-up's words alone, or stops
-// on them, has ignored it. It is run twice, once for each way a host hands
-// the turn context (HOSTS): in the job folder, as the container runner does,
-// and among the message's files under their refs' tails, as a fleet adapter
-// does. It must take the follow-up on both.
+// says). The files the example gives come with the follow-up, as a room's
+// drive sends them again with every message. No model is reached: every call
+// out is answered here, and a call that carries the turn step's format
+// (agentmesh-turn-v1) is answered with a decision the check makes, as a model
+// would make it from what it was shown.
 //
-// What it runs: the offering's run command (agent-runtime-requirements.json),
+// Two turns, each on both ways a host names the files (HOSTS):
+//   a clear follow-up, "Make it shorter, and keep the rest as it was.": the
+//      decision runs the offering with the first request merged in, but only
+//      when the call carried the first request; the agent passes when the
+//      mark reaches its work (a call after the turn step, its reply, or what
+//      it delivers). An agent that never shows its model the conversation,
+//      or does the follow-up's words alone, fails.
+//   an unclear one, "Can you do the other one as well?": the decision is a
+//      question back; the agent passes when the question reaches the person
+//      (its reply, or question.md) and it does no work. An agent that works
+//      anyway fails.
+//
+// What runs: the offering's run command (agent-runtime-requirements.json),
 // with node, in a folder of its own, with nothing of this machine's
 // environment. Every system the package declares gets a stand-in key and
-// setting, the model's four settings name a stand-in, and every call out is
-// answered here, never sent: fetch is replaced before the script loads
-// (recorded, then answered with one stand-in body that reads as a model's
-// answer in each protocol), and node's http and https refuse. An offering
-// with no run command is a harness's, and the host frames the conversation
-// for its harness on every turn (agents/image/one-message.mjs,
-// conversationWords), so it passes. An offering only agents start (a process
-// step, started_by without "person") is not offered in a work room and is
-// not run. An offering that declares it takes no follow-up, with why
-// (follow_ups { handled: false, why }, proposed for Common Agent 0.45.0,
-// Section 6.13.2), is not run either; one that says so with no why fails.
+// setting, the model's four settings name a stand-in, fetch is replaced
+// before the script loads (recorded, then answered), and node's http and
+// https refuse. An offering with no run command is a harness's: the host
+// frames the conversation for its harness on every turn, and its model
+// decides, so it passes. An offering only agents start (a process step) is
+// not offered in a work room and is not run.
 //
 //   node checks/follow-ups.mjs <package folder>...   exits 1 when one ignores a follow-up
-//   node checks/follow-ups.mjs --self-test           an agent that reads only the newest message fails, one on the shared module passes
+//   node checks/follow-ups.mjs --self-test           the three samples: one that reads only the newest message and one that works on an unclear message fail, one on the turn step passes
 //
 //   needs: node >= 22
 import { spawnSync } from "node:child_process";
@@ -55,8 +57,14 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 
 /** The word the first turn carries, and nothing else does. */
 export const MARK = "Quillmere";
-/** The follow-up the check sends. */
+/** The clear follow-up the check sends. */
 export const FOLLOW_UP = "Make it shorter, and keep the rest as it was.";
+/** The unclear one. */
+export const UNCLEAR = "Can you do the other one as well?";
+/** The word the question back carries, and nothing else does. */
+export const QUESTION_MARK = "Thornbury";
+/** The turn step's answer format, which marks its call. */
+export const TURN_FORMAT = "agentmesh-turn-v1";
 /** The most one run may take. */
 export const RUN_SECONDS = 60;
 /** The model's four settings (Common Agent 12.4.1), as the check places them. */
@@ -66,7 +74,8 @@ const STAND_IN_ADDRESS = "http://127.0.0.1:9";
 
 const readJson = (p) => { try { return JSON.parse(readFileSync(p, "utf8")); } catch { return null; } };
 const clip = (s, n = 160) => { const t = String(s ?? "").replace(/\s+/g, " ").trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; }; // cut-ok: a finding quotes the start of a reply; the whole reply is the agent's
-const has = (text) => String(text ?? "").toLowerCase().includes(MARK.toLowerCase());
+const has = (text, word = MARK) => String(text ?? "").toLowerCase().includes(word.toLowerCase());
+const isTurnCall = (c) => String(c?.body ?? "").includes(TURN_FORMAT);
 
 /** The offering a work room sends messages to, or null when people do not start any. */
 export function roomOffering(descriptor) {
@@ -75,13 +84,6 @@ export function roomOffering(descriptor) {
   if (!o) return null;
   const by = Array.isArray(o.started_by) ? o.started_by : null;
   return by && !by.includes("person") ? null : o;
-}
-
-/** What an offering declares about follow-ups: { handled: false, why } when it takes none. */
-export function declaredFollowUps(offering) {
-  const f = offering?.follow_ups;
-  if (!f || typeof f !== "object" || f.handled !== false) return null;
-  return { handled: false, why: String(f.why ?? "").trim() };
 }
 
 /** The first request, from the offering's example, with the mark in it. */
@@ -94,21 +96,22 @@ export function firstRequest(offering) {
   return inputs.map(([k, v], i) => `${k}: ${v.trim()}${i === 0 ? ` (for the ${MARK} team)` : ""}`).join("\n");
 }
 
-// A 4x4 JPEG and a 1x1 PNG: enough for an agent that reads a picture's size.
-const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x04, 0x00, 0x04, 0x03, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 0xff, 0xd9]);
-const PNG = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8ffff3f0005fe02fea7d6a4b70000000049454e44ae426082", "hex");
-
-/** The file the agent's earlier answer carried: its first output's kind, with the mark in it where it can hold words. */
-export function earlierOutput(offering, request) {
-  const out = (offering?.outputs ?? [])[0] ?? {};
-  const kind = typeof out.kind === "string" && out.kind.includes("/") ? out.kind : "text/markdown";
-  const stem = String(out.name || "the earlier output").replace(/[^\w .-]+/g, " ").trim().replace(/\s+/g, "-") || "output";
-  if (kind === "image/png") return { name: `${stem}.png`, media_type: kind, bytes: PNG };
-  if (kind.startsWith("image/")) return { name: `${stem}.jpg`, media_type: kind, bytes: JPEG };
-  if (/json/.test(kind)) return { name: `${stem}.json`, media_type: kind, bytes: Buffer.from(JSON.stringify({ about: request, note: "the earlier output" }, null, 2)) };
-  if (kind === "text/html") return { name: `${stem}.html`, media_type: kind, bytes: Buffer.from(`<!DOCTYPE html><html><body><h1>${request}</h1><p>The earlier output.</p></body></html>\n`) };
-  const media = kind.startsWith("text/") ? kind : "text/markdown";
-  return { name: `${stem}.${media === "text/plain" ? "txt" : "md"}`, media_type: media, bytes: Buffer.from(`# ${request}\n\nThe earlier output.\n`) };
+/**
+ * The decisions the stand-in model gives the turn step, as a model would from
+ * what it was shown: { seen, unseen }, seen when the call carried the mark.
+ * The clear follow-up runs the offering with every text input it requires
+ * filled with the first request and the change; without the mark, with the
+ * change alone. The unclear one asks a question.
+ */
+export function decisionsFor(offering, request, which) {
+  if (which === "unclear") {
+    const ask = { format: TURN_FORMAT, do: "ask", question: `Which one do you mean? (${QUESTION_MARK})` };
+    return { seen: ask, unseen: ask };
+  }
+  const texts = (offering?.inputs ?? []).filter((i) => i?.kind === "text" && typeof i.name === "string");
+  const named = texts.filter((i) => i.required).length ? texts.filter((i) => i.required) : texts.slice(0, 1);
+  const run = (words) => ({ format: TURN_FORMAT, do: "run", skill: offering.id, inputs: Object.fromEntries(named.map((i) => [i.name, words])), request: words, said: "I took that as a change to the last one." });
+  return { seen: run(`${request}\nChanged: ${FOLLOW_UP}`), unseen: run(FOLLOW_UP) };
 }
 
 /** Every environment name the package declares for a system: credentials and settings. */
@@ -124,15 +127,21 @@ export function declaredEnv(requirements) {
 }
 
 // What runs before the agent's own code: every fetch recorded and answered,
-// node's http and https refused.
+// node's http and https refused. A call carrying the turn step's format is
+// answered with the check's decision (FOLLOW_UP_CHECK_TURN: {seen, unseen}),
+// every other with "OK"; each answer reads as a model's in every protocol. An
+// empty request (no contents, no messages), which an agent sends to see that a
+// model is there at no cost, is refused as a provider refuses it, and is not
+// work.
 const GUARD = `import { appendFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 const LOG = process.env.FOLLOW_UP_CHECK_LOG;
-const ANSWER = JSON.stringify({
-  candidates: [{ content: { role: "model", parts: [{ text: "OK" }] }, finishReason: "STOP" }],
+const TURN = JSON.parse(process.env.FOLLOW_UP_CHECK_TURN || "null");
+const answer = (text) => JSON.stringify({
+  candidates: [{ content: { role: "model", parts: [{ text }] }, finishReason: "STOP" }],
   usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
-  choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
-  content: [{ type: "text", text: "OK" }], stop_reason: "end_turn", role: "assistant", type: "message",
+  choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }],
+  content: [{ type: "text", text }], stop_reason: "end_turn", role: "assistant", type: "message",
   usage: { input_tokens: 1, output_tokens: 1, prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
 });
 async function bodyText(body) {
@@ -148,8 +157,14 @@ globalThis.fetch = async (input, init = {}) => {
   const url = typeof input === "string" ? input : input?.url ?? String(input);
   let body = "";
   try { body = await bodyText(init.body ?? (typeof input?.text === "function" ? await input.clone().text() : null)); } catch {}
-  appendFileSync(LOG, JSON.stringify({ url, body }) + "\\n");
-  return new Response(ANSWER, { status: 200, headers: { "content-type": "application/json" } });
+  let parsed = null;
+  try { parsed = JSON.parse(body); } catch {}
+  const empty = !!parsed && ((Array.isArray(parsed.contents) && !parsed.contents.length) || (Array.isArray(parsed.messages) && !parsed.messages.length));
+  appendFileSync(LOG, JSON.stringify({ url, body, ...(empty ? { probe: true } : {}) }) + "\\n");
+  if (empty) return new Response(JSON.stringify({ error: { code: 400, message: "At least one contents field is required; messages: at least one message is required.", status: "INVALID_ARGUMENT" } }), { status: 400, headers: { "content-type": "application/json" } });
+  const turn = TURN && body.includes(${JSON.stringify(TURN_FORMAT)});
+  const text = turn ? JSON.stringify(body.toLowerCase().includes(${JSON.stringify(MARK.toLowerCase())}) ? TURN.seen : TURN.unseen) : "OK";
+  return new Response(answer(text), { status: 200, headers: { "content-type": "application/json" } });
 };
 const require = createRequire(import.meta.url);
 for (const name of ["node:http", "node:https"]) {
@@ -183,7 +198,7 @@ export function exampleFiles(offering, dir) {
   return out;
 }
 
-/** Text of every file the agent delivered, for the mark. */
+/** Text of every file the agent delivered or left (out/, pieces.json, question.md). */
 function deliveredText(jobDir) {
   const out = [];
   const walk = (d) => {
@@ -197,15 +212,26 @@ function deliveredText(jobDir) {
     }
   };
   walk(join(jobDir, "out"));
-  if (existsSync(join(jobDir, "pieces.json"))) out.push(readFileSync(join(jobDir, "pieces.json"), "utf8"));
+  for (const f of ["pieces.json", "question.md"]) if (existsSync(join(jobDir, f))) out.push(readFileSync(join(jobDir, f), "utf8"));
   return out;
 }
 
 /**
+ * The two ways a host names the files a message brings, as the check lays
+ * them out: the container runner by their own names, a fleet adapter as
+ * "<the last 8 characters of its ref>-<its name>" (mesh-adapter
+ * receiveFiles). `says` begins a finding on that host.
+ */
+const HOSTS = [
+  { layout: "job", says: "" },
+  { layout: "files", says: "where the host saves files under their refs (a fleet adapter's way), " },
+];
+
+/**
  * Run one package's room offering as the turn after a first request and its
- * answer. Answers { offering, kind, passed, why, calls }: kind is "ran",
- * "harness" (no run command), "not in rooms" (only agents start it) or
- * "declares none" (follow_ups.handled false, with why).
+ * answer, a clear follow-up and an unclear one, on both hosts' ways. Answers
+ * { name, offering, kind, passed, why, calls }: kind is "ran", "harness" (no
+ * run command) or "not in rooms" (only agents start it).
  */
 export function checkPackage(dir, { node = process.execPath, seconds = RUN_SECONDS } = {}) {
   const descriptor = readJson(join(dir, "agent-descriptor.json"));
@@ -215,90 +241,52 @@ export function checkPackage(dir, { node = process.execPath, seconds = RUN_SECON
   if (!descriptor) return { name, offering: null, kind: "ran", passed: false, why: "it has no agent-descriptor.json the check can read" };
   const offering = roomOffering(descriptor);
   if (!offering) return { name, offering: null, kind: "not in rooms", passed: true, why: "only agents start its offerings, so no work room sends it messages" };
-  const declared = declaredFollowUps(offering);
-  if (declared) {
-    return declared.why
-      ? { name, offering: offering.id, kind: "declares none", passed: true, why: declared.why }
-      : { name, offering: offering.id, kind: "declares none", passed: false, why: "its offering says it takes no follow-up (follow_ups.handled false) and does not say why" };
-  }
   const run = requirements?.run?.[offering.id];
-  if (!run?.command?.length) return { name, offering: offering.id, kind: "harness", passed: true, why: "a harness answers it, and the host hands its harness the conversation on every turn" };
+  if (!run?.command?.length) return { name, offering: offering.id, kind: "harness", passed: true, why: "a harness answers it: the host hands its harness the conversation on every turn, and its model decides" };
   if (run.command[0] !== "node") return { name, offering: offering.id, kind: "ran", passed: false, why: `its command runs ${run.command[0]}, and the check runs only node, where it can answer every call out itself` };
-
   const request = firstRequest(offering);
-  const earlier = earlierOutput(offering, request);
-  // Both hosts' ways of handing the turn context: an agent the container
-  // runner runs reads it in the job folder, one a fleet adapter runs reads it
-  // among the message's files, and a package is run by either.
   let calls = 0;
-  for (const host of HOSTS) {
-    const r = turnOn(host, { dir, name, offering, run, requirements, request, earlier, node, seconds });
-    if (!r.passed) return { name, offering: offering.id, kind: "ran", passed: false, why: `${host.says}${r.why}`, calls: r.calls };
-    calls += r.calls;
+  for (const which of ["clear", "unclear"]) {
+    for (const host of HOSTS) {
+      const r = turnOn(host, which, { dir, name, offering, run, requirements, request, node, seconds });
+      if (!r.passed) return { name, offering: offering.id, kind: "ran", passed: false, why: `${host.says}${r.why}`, calls: r.calls };
+      calls += r.calls;
+    }
   }
-  return { name, offering: offering.id, kind: "ran", passed: true, why: "the earlier request reached its work on both hosts' layouts", calls };
+  return { name, offering: offering.id, kind: "ran", passed: true, why: "a clear follow-up reached its work with the earlier request, and an unclear one was asked about, on both hosts' ways", calls };
 }
-
-/**
- * The two ways a host hands the turn context, as the check lays them out:
- *   job    the container runner (agents/image/one-message.mjs,
- *          takeConversation): conversation.json in MESH_JOB_DIR, each file
- *          its turns carried under conversation/ with its path written in
- *   files  a fleet adapter (mesh-adapter receiveFiles): conversation.json and
- *          the files its turns carried among the message's files, each saved
- *          as "<the last 8 characters of its ref>-<its name>", and the turns
- *          name refs
- * `says` begins a finding on that host; the first host's says nothing, so its
- * finding reads as it always has.
- */
-const HOSTS = [
-  { layout: "job", says: "" },
-  { layout: "files", says: "where the turn context comes among the message's files (a fleet adapter's way), " },
-];
 
 /** A ref as the platform's store names one, for the files layout. */
 const refOf = (what) => `art_followupcheck${what}`.padEnd(24, "0");
 
-/** One run of the offering as the next turn, on one host's layout: {passed, why, calls}. */
-function turnOn(host, { dir, name, offering, run, requirements, request, earlier, node, seconds }) {
+/** One run of the offering as the next turn: {passed, why, calls}. */
+function turnOn(host, which, { dir, name, offering, run, requirements, request, node, seconds }) {
   const at = mkdtempSync(join(tmpdir(), "follow-up-check-"));
+  const said = which === "clear" ? FOLLOW_UP : UNCLEAR;
   try {
     const job = join(at, "job");
     const records = join(at, "records");
     const work = join(at, "work");
     const given = join(at, "in");
-    for (const d of [job, records, work, given, join(job, "conversation"), join(at, "tmp")]) mkdirSync(d, { recursive: true });
-    const onFleet = host.layout === "files";
-    // A fleet adapter saves what a message brings under its ref's tail.
-    const saved = (ref, fileName) => join(given, `${ref.slice(-8)}-${fileName}`);
-    const earlierRef = refOf("earlier1");
-    const earlierPath = onFleet ? saved(earlierRef, earlier.name) : join(job, "conversation", `2-${earlier.name}`);
-    writeFileSync(earlierPath, earlier.bytes);
-    const answered = `Here is what you asked for: ${earlier.name}.`;
-    const conversationPath = onFleet ? saved(refOf("conversa"), "conversation.json") : join(job, "conversation.json");
-    const earlierFile = onFleet ? { name: earlier.name, media_type: earlier.media_type, ref: earlierRef } : { name: earlier.name, media_type: earlier.media_type, path: earlierPath };
-    writeFileSync(conversationPath, `${JSON.stringify({ format: "agentmesh-conversation-v1", context_id: null, turns: [
-      { from: "requester", by: "Jun Park", text: request, at: "2026-12-15T17:00:00.000Z", files: [] },
-      { from: "agent", text: answered, at: "2026-12-15T17:01:00.000Z", files: [earlierFile] },
-    ] }, null, 2)}\n`);
+    for (const d of [job, records, work, given, join(at, "tmp")]) mkdirSync(d, { recursive: true });
     const quote = (t) => t.split("\n").map((l) => `> ${l}`).join("\n");
-    const room = onFleet ? saved(refOf("roomconv"), "room-conversation.md") : join(given, "room-conversation.md");
+    const answered = "Here is what you asked for.";
+    const room = join(given, host.layout === "files" ? `${refOf("roomconv").slice(-8)}-room-conversation.md` : "room-conversation.md");
     writeFileSync(room, [
       "# The conversation in \"Follow-up check\"", "", "Work room: follow-up-check", "",
       "Everything said in this work room, oldest first, with who said it and what was attached.", "",
       `**Jun Park (who asked)** (2026-12-15T17:00:00.000Z):`, quote(`@${name} ${request}`), "",
       `**${name}** (2026-12-15T17:01:00.000Z):`, quote(answered), "",
-      `- ${name} attached ${earlier.name}, as an output (2026-12-15T17:01:00.000Z).`, "",
-      `**Jun Park (who asked)** (2026-12-15T17:02:00.000Z):`, quote(`@${name} ${FOLLOW_UP}`), "",
+      `- ${name} attached the-earlier-output, as an output (2026-12-15T17:01:00.000Z).`, "",
+      `**Jun Park (who asked)** (2026-12-15T17:02:00.000Z):`, quote(`@${name} ${said}`), "",
     ].join("\n"));
     const values = { job_dir: job, records, work, message_id: "follow-up-check", sender: "jun.park", handle: "jun.park", in_reply_to: "none" };
     const messageFile = run.message_file ? fill(run.message_file, values) : join(job, "message.txt");
     mkdirSync(dirname(messageFile), { recursive: true });
-    writeFileSync(messageFile, FOLLOW_UP);
+    writeFileSync(messageFile, said);
     const argv = run.command.slice(1).map((a) => inPackage(fill(a, values), dir));
     const sent = [{ path: room, media_type: "text/markdown" }];
-    if (onFleet) sent.push({ path: conversationPath, media_type: "application/json" }, { path: earlierPath, media_type: earlier.media_type });
-    for (const f of exampleFiles(offering, dir)) { const p = join(given, f.name); copyFileSync(f.path, p); sent.push({ path: p, media_type: f.media_type }); }
+    for (const f of exampleFiles(offering, dir)) { const p = join(given, host.layout === "files" ? `${refOf(f.name.length).slice(-8)}-${f.name}` : f.name); copyFileSync(f.path, p); sent.push({ path: p, media_type: f.media_type }); }
     for (const f of sent) for (const frag of run.per_file ?? []) argv.push(fill(frag, { ...values, file_path: f.path, file_media_type: f.media_type }));
     const guard = join(at, "guard.mjs");
     writeFileSync(guard, GUARD);
@@ -308,30 +296,40 @@ function turnOn(host, { dir, name, offering, run, requirements, request, earlier
       PATH: process.env.PATH ?? "", ...(process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
       TEMP: join(at, "tmp"), TMP: join(at, "tmp"), TMPDIR: join(at, "tmp"), HOME: at, USERPROFILE: at,
       ...declaredEnv(requirements), ...MODEL_ENV,
-      MESH_JOB_DIR: job, ...(onFleet ? {} : { MESH_CONVERSATION_FILE: conversationPath }), FOLLOW_UP_CHECK_LOG: log,
+      MESH_JOB_DIR: job, FOLLOW_UP_CHECK_LOG: log, FOLLOW_UP_CHECK_TURN: JSON.stringify(decisionsFor(offering, request, which)),
     };
     const r = spawnSync(node, ["--import", pathToFileURL(guard).href, ...argv], { cwd: job, env, encoding: "utf8", timeout: seconds * 1000, maxBuffer: 32 * 1024 * 1024 });
     const calls = readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+    const work_ = calls.filter((c) => !isTurnCall(c) && !c.probe);
     const stdout = String(r.stdout ?? "");
     let reply = stdout;
     if (String(run.reply ?? "").startsWith("json:")) { try { const v = JSON.parse(stdout)[run.reply.slice(5)]; reply = v == null ? "" : String(v); } catch { /* the words as printed */ } }
-    const reached = calls.some((c) => has(c.body)) || has(stdout) || deliveredText(job).some(has);
+    const left = deliveredText(job);
+    const after = `asked "${said}" after answering "${clip(request, 80)}", it`;
+    if (r.error?.code === "ETIMEDOUT") return { passed: false, why: `${after} did not finish in ${seconds} seconds`, calls: calls.length };
+    if (which === "unclear") {
+      const asked = has(stdout, QUESTION_MARK) || left.some((t) => has(t, QUESTION_MARK));
+      if (asked && !work_.length) return { passed: true, calls: calls.length };
+      const did = work_.length
+        ? `did the work anyway (${work_.length} call${work_.length === 1 ? "" : "s"} out after deciding${calls.some(isTurnCall) ? "" : ", and it never asked its model what the message meant"})`
+        : `answered "${clip(reply)}" and never asked the person what it meant`;
+      return { passed: false, why: `${after} ${did}`, calls: calls.length };
+    }
+    const reached = work_.some((c) => has(c.body)) || has(stdout) || left.some((t) => has(t));
     if (reached) return { passed: true, calls: calls.length };
-    const did = r.error?.code === "ETIMEDOUT"
-      ? `did not finish in ${seconds} seconds`
-      : calls.length
-        ? `made ${calls.length} call${calls.length === 1 ? "" : "s"} out, and none carried the earlier request or its earlier output`
-        : r.status !== 0
-          ? `stopped (exit ${r.status}): ${clip(String(r.stderr ?? "").trim().split("\n").at(-1) || reply)}`
-          : `answered "${clip(reply)}" without the earlier request or output`;
-    return { passed: false, why: `asked "${FOLLOW_UP}" after answering "${clip(request, 80)}", it ${did}`, calls: calls.length };
+    const did = work_.length
+      ? `made ${work_.length} call${work_.length === 1 ? "" : "s"} out, and none carried the earlier request${calls.some(isTurnCall) ? " (its model was not shown the conversation)" : ""}`
+      : r.status !== 0
+        ? `stopped (exit ${r.status}): ${clip(String(r.stderr ?? "").trim().split("\n").at(-1) || reply)}`
+        : `answered "${clip(reply)}" without the earlier request`;
+    return { passed: false, why: `${after} ${did}`, calls: calls.length };
   } finally {
     rmSync(at, { recursive: true, force: true });
   }
 }
 
 /** What to do about a finding, in the check's words. */
-export const HOW_TO_FIX = "Read the turn context with the shared follow-up module (follow-up.mjs, kept in adlc at agents/package-maker/shared/ and copied byte for byte into the package's scripts/): readTurnContext gives the last output and the request behind it, classify says whether the message changes it, asks something new, asks about it, or is thanks or a status question, and the work gets the original request with the change. An agent that only ever does one thing per message says so on its offering instead: follow_ups { handled: false, why } (proposed for Common Agent 0.45.0, Section 6.13.2).";
+export const HOW_TO_FIX = "Let the agent's model decide what each message asks, with the shared turn step (turn-step.mjs, kept in adlc at agents/package-maker/shared/ and copied byte for byte into the package's scripts/): readTurn reads the room's conversation and the message, decideTurn hands them with the agent's skills to its own model once, and the agent runs the skill it chose with everything asked so far merged in, answers in words, or asks the question back (writeQuestion), and works nothing it could not tell.";
 
 /** The check's findings for the folders, as sentences: [] when every one takes a follow-up. */
 export function followUpProblems(dirs, opts = {}) {
@@ -343,21 +341,22 @@ export function followUpProblems(dirs, opts = {}) {
   return out;
 }
 
-/** The module's master, wherever this check is kept: beside it (a kit), or in adlc. */
+/** The turn step's master, wherever this check is kept: beside it (a kit), or in adlc. */
 export function moduleSource() {
-  for (const p of [join(HERE, "follow-up.mjs"), join(HERE, "..", "agents", "package-maker", "shared", "follow-up.mjs"), join(HERE, "..", "adlc", "agents", "package-maker", "shared", "follow-up.mjs")]) if (existsSync(p)) return p;
+  for (const p of [join(HERE, "turn-step.mjs"), join(HERE, "..", "agents", "package-maker", "shared", "turn-step.mjs"), join(HERE, "..", "adlc", "agents", "package-maker", "shared", "turn-step.mjs")]) if (existsSync(p)) return p;
   return null;
 }
 
 /**
- * Two sample agents in a folder of their own, for the self-test: one that
- * reads only the newest message (what Web searcher 0.4.0 did), and one that
- * reads the turn context with the shared module. Answers { root, ignores,
- * follows }; the caller removes root.
+ * Three sample agents in a folder of their own, for the self-test: one that
+ * reads only the newest message (what Web searcher 0.4.0 did), one on the
+ * turn step that works even when its model asks a question back, and one on
+ * the turn step that does as its model decides. Answers { root, ignores,
+ * presses, follows }; the caller removes root.
  */
 export function sampleAgents() {
   const root = mkdtempSync(join(tmpdir(), "follow-up-samples-"));
-  const descriptor = (slug) => ({ name: slug === "ignores" ? "Ignores follow-ups" : "Follows up", agent_version: "0.1.0",
+  const descriptor = (slug) => ({ name: { ignores: "Ignores follow-ups", presses: "Presses on", follows: "Follows up" }[slug], agent_version: "0.1.0",
     offerings: [{ id: "find-pages", name: "Find pages", started_by: ["person", "agent"], works_as: "job",
       inputs: [{ name: "topic", kind: "text", required: true }], outputs: [{ name: "pages", kind: "text/markdown" }],
       example: { inputs: { topic: "Lantern festivals" }, good_result: "A short list of pages about lantern festivals." } }] });
@@ -369,43 +368,49 @@ const at = (k) => { const i = args.indexOf(k); return i < 0 ? null : args[i + 1]
 const files = args.flatMap((a, i) => (args[i - 1] === "--file" ? [a] : []));
 const text = readFileSync(at("--text-file"), "utf8");
 const ask = async (prompt) => { const r = await fetch(process.env.MODEL_ENDPOINT, { method: "POST", body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }) }); return (await r.json()).candidates?.[0]?.content?.parts?.[0]?.text ?? ""; };
+const say = (reply) => console.log(JSON.stringify({ reply }));
+`;
+  const onStep = (pressOn) => `${head}import { readTurn, decideTurn, skillsOf, writeQuestion } from "./turn-step.mjs";
+const turn = readTurn({ jobDir: at("--job"), files, text });
+const skills = skillsOf(JSON.parse(readFileSync(new URL("../agent-descriptor.json", import.meta.url), "utf8")));
+const d = await decideTurn({ turn, me: { name: "Follows up", does: "finds pages on the web" }, skills, ask, noun: "search" });
+if (d.do === "answer" || d.do === "unclear") say(d.text);
+else if (d.do === "ask" && !${pressOn}) say(writeQuestion(at("--job"), d.question));
+else say("Found: " + await ask("List pages about: " + (d.do === "run" ? d.request : text)));
 `;
   const scripts = {
     ignores: `${head}// Every message is a new request: the follow-up's words are searched as they are.
-const found = await ask("List pages about: " + text);
-console.log(JSON.stringify({ reply: "Found: " + found }));
+say("Found: " + await ask("List pages about: " + text));
 `,
-    follows: `${head}import { classify, chatReply, readTurnContext } from "./follow-up.mjs";
-const ctx = readTurnContext({ jobDir: at("--job"), files, me: "Follows up" });
-const said = classify(text, { last: ctx.last, process: ctx.process });
-if (said.kind === "chat" || said.kind === "status") { console.log(JSON.stringify({ reply: chatReply(said, { noun: "list", last: ctx.last }) })); process.exit(0); }
-const prompt = said.kind === "change" ? "List pages about: " + ctx.last.request + "\\nChanged as asked: " + [...ctx.last.changes, text].join("; ") : "List pages about: " + text;
-console.log(JSON.stringify({ reply: "Found: " + await ask(prompt) }));
-`,
+    presses: onStep(true),
+    follows: onStep(false),
   };
   const source = moduleSource();
-  for (const slug of ["ignores", "follows"]) {
+  for (const slug of ["ignores", "presses", "follows"]) {
     const dir = join(root, slug);
     mkdirSync(join(dir, "scripts"), { recursive: true });
     writeFileSync(join(dir, "agent-descriptor.json"), JSON.stringify(descriptor(slug), null, 2));
     writeFileSync(join(dir, "agent-runtime-requirements.json"), JSON.stringify(requirements, null, 2));
     writeFileSync(join(dir, "scripts", "find.mjs"), scripts[slug]);
-    if (slug === "follows" && source) copyFileSync(source, join(dir, "scripts", "follow-up.mjs"));
+    if (slug !== "ignores" && source) copyFileSync(source, join(dir, "scripts", "turn-step.mjs"));
   }
-  return { root, ignores: join(root, "ignores"), follows: join(root, "follows") };
+  return { root, ignores: join(root, "ignores"), presses: join(root, "presses"), follows: join(root, "follows") };
 }
 
-/** The self-test: the agent that ignores follow-ups fails and names why; the one on the module passes. */
+/** The self-test: the sample that ignores follow-ups and the one that works on an unclear message fail, and say why; the one on the turn step passes. */
 export function selfTest(opts = {}) {
   const s = sampleAgents();
   try {
     const bad = checkPackage(s.ignores, opts);
+    const pressed = checkPackage(s.presses, opts);
     const good = checkPackage(s.follows, opts);
     const problems = [];
     if (bad.passed) problems.push("the sample that reads only the newest message passed");
     else if (!/none carried the earlier request/.test(bad.why)) problems.push(`the sample that reads only the newest message failed for another reason: ${bad.why}`);
-    if (!good.passed) problems.push(`the sample on the shared module failed: ${good.why}`);
-    return { problems, bad, good };
+    if (pressed.passed) problems.push("the sample that works on an unclear message passed");
+    else if (!/did the work anyway/.test(pressed.why)) problems.push(`the sample that works on an unclear message failed for another reason: ${pressed.why}`);
+    if (!good.passed) problems.push(`the sample on the turn step failed: ${good.why}`);
+    return { problems, bad, pressed, good };
   } finally {
     rmSync(s.root, { recursive: true, force: true });
   }
@@ -414,9 +419,9 @@ export function selfTest(opts = {}) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
   if (args.includes("--self-test")) {
-    const { problems, bad } = selfTest();
+    const { problems, bad, pressed } = selfTest();
     if (problems.length) { for (const p of problems) console.error(`follow-ups self-test: ${p}`); process.exit(1); }
-    console.log(`follow-ups self-test: the sample that ignores follow-ups fails (${bad.why}); the sample on the shared module passes`);
+    console.log(`follow-ups self-test: the sample that ignores follow-ups fails (${bad.why}); the one that works on an unclear message fails (${pressed.why}); the sample on the turn step passes`);
     process.exit(0);
   }
   const problems = followUpProblems(args.length ? args.map((a) => resolve(a)) : [process.cwd()]);
