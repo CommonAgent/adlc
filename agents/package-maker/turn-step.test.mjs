@@ -152,6 +152,15 @@ test("answers are read fenced, with words around them, or not at all", () => {
   assert.equal(existsSync(join(tmpdir(), "nothing-written-here")), false);
 });
 
+test("an input the model names shortly, or leaves empty beside its whole request, is still filled", () => {
+  const change = { ok: true, decision: { do: "run", skill: "change-a-picture", inputs: { "the change": "Make them stand." }, request: "Make them stand.", said: "" } };
+  assert.deepEqual(checkDecision({ do: "run", skill: "change-a-picture", inputs: { change: "Make them stand." } }, SKILLS), change);
+  assert.deepEqual(checkDecision({ do: "run", skill: "change-a-picture", inputs: { The_Change: "Make them stand." } }, SKILLS), change);
+  assert.deepEqual(checkDecision({ do: "run", skill: "change-a-picture", inputs: {}, request: "Make them stand." }, SKILLS), change);
+  assert.deepEqual(checkDecision({ do: "run", skill: "change-a-picture", inputs: { picture: "x" } }, SKILLS), { ok: false, why: "the model chose change-a-picture and left its required input the change empty" });
+  assert.match(promptFor({ turn: { text: "x", room: ROOM, turns: [] }, me: { name: "Picture maker" }, skills: SKILLS }).text ?? JSON.stringify(promptFor({ turn: { text: "x", room: ROOM, turns: [] }, me: { name: "Picture maker" }, skills: SKILLS })), /each under its name exactly as listed/);
+});
+
 test("the module carries no hidden character, as the packer refuses one in a package", () => {
   const source = readFileSync(new URL("./shared/turn-step.mjs", import.meta.url), "utf8");
   const hidden = [...source].map((c, i) => [c.codePointAt(0), i]).filter(([n]) => n === 0xfeff || (n >= 0x200b && n <= 0x200f) || (n >= 0x202a && n <= 0x202e) || (n >= 0x2060 && n <= 0x2064));
