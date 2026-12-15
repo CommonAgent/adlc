@@ -373,7 +373,7 @@ export function conversationIn({ jobDir = "", files = [] } = {}) {
   if (conv?.format !== CONVERSATION_FORMAT || !Array.isArray(conv.turns)) return null;
   const byRef = (ref) => {
     if (typeof ref !== "string" || ref.length < 8) return null;
-    const saved = `${ref.slice(-8)}-`;
+    const saved = `${ref.slice(-8)}-`; // cut-ok: the adapter saves a file under its ref's last 8 characters (mesh-adapter receiveFiles); this matches that name and drops nothing
     return given.find((g) => basename(String(g.path)).startsWith(saved))?.path ?? null;
   };
   const placed = (f) => (f?.path && existsSync(f.path) ? f : { ...f, path: byRef(f?.ref) });
