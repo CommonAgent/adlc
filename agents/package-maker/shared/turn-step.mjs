@@ -60,7 +60,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
-export const TURN_STEP_VERSION = "1.0.1";
+export const TURN_STEP_VERSION = "1.0.2";
 export const TURN_FORMAT = "agentmesh-turn-v1";
 export const DOES = ["run", "answer", "ask"];
 export const ROOM_CONVERSATION = "room-conversation.md";
@@ -79,10 +79,13 @@ export const TRIES = 2;
 
 /** The name a file was sent with, from the name a host saved it under. A
  *  fleet adapter saves what a message brings as "<the last 8 characters of
- *  its ref>-<its name>" (mesh-adapter receiveFiles); this reads it back by
- *  the rule Brief coach and Media Maker use (namedFiles). */
+ *  its ref>-<its name>" (mesh-adapter receiveFiles), and the fleet's job
+ *  runner as "<its place in the message>-<those 8>-<its name>"
+ *  ("0-yh1NUCqA-room-conversation.md"); this reads either back. */
 export function sentName(saved) {
   const raw = basename(String(saved ?? ""));
+  const rest = raw.slice(/^\d+-/.exec(raw)?.[0].length ?? 0);
+  if (rest !== raw && rest.length > 9 && rest[8] === "-") return rest.slice(9);
   return raw.length > 9 && raw[8] === "-" ? raw.slice(9) : raw;
 }
 
@@ -113,7 +116,7 @@ export function conversationIn({ jobDir = "", files = [] } = {}) {
   const byRef = (ref) => {
     if (typeof ref !== "string" || ref.length < 8) return null;
     const saved = `${ref.slice(-8)}-`; // cut-ok: the adapter saves a file under its ref's last 8 characters (mesh-adapter receiveFiles); this matches that name and drops nothing
-    return given.find((g) => basename(String(g.path)).startsWith(saved))?.path ?? null;
+    return given.find((g) => basename(String(g.path)).replace(/^\d+-(?=.{8}-)/, "").startsWith(saved))?.path ?? null;
   };
   const placed = (f) => (f?.path && existsSync(f.path) ? f : { ...f, path: byRef(f?.ref) });
   return { ...conv, turns: conv.turns.map((t) => (t && Array.isArray(t.files) ? { ...t, files: t.files.map(placed) } : t)) };

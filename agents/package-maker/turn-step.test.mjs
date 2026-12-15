@@ -130,6 +130,23 @@ test("outside a room, a continuing turn's conversation.json is the conversation;
   } finally { j.close(); }
 });
 
+test("the fleet's job runner saves a file as <place>-<ref's last 8>-<name>, and the room's conversation is still found under it", () => {
+  const j = job();
+  try {
+    const room = join(j.dir, "0-yh1NUCqA-room-conversation.md");
+    writeFileSync(room, ROOM);
+    const pic = join(j.dir, "1-pict0001-Picture.jpg");
+    writeFileSync(pic, "jpg");
+    const turn = readTurn({ jobDir: j.dir, files: [`${room}::text/markdown`, `${pic}::image/jpeg`], text: "thanks" });
+    assert.equal(turn.before, true, "the room's conversation is found");
+    assert.match(turn.room, /Work room: room-1/);
+    assert.deepEqual(turn.files, [`${pic}::image/jpeg`]);
+    assert.equal(fileOf(pic).name, "Picture.jpg");
+    assert.equal(fileOf(join(j.dir, "yh1NUCqA-room-conversation.md")).name, "room-conversation.md", "the adapter's own form still reads");
+    assert.equal(fileOf(join(j.dir, "3-notes.txt")).name, "3-notes.txt", "a name that only starts with a number is left as it is");
+  } finally { j.close(); }
+});
+
 test("a picture to see goes as a part; a long conversation is cut at its start, and says so", () => {
   const j = job();
   try {
