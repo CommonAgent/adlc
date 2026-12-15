@@ -294,6 +294,18 @@ def host_report():
             report["capacity"] = survey
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         pass
+    # The adapter layer each harness's tries are built on here (deploymgr
+    # tenantLayers): one sha256 per harness, of the tenant image's files, the
+    # adapter image and the harness image. The platform stamps a person's
+    # agent with it, so a new adapter image or a changed layer file reaches
+    # every agent once, without a new harness image tag.
+    try:
+        p = subprocess.run(["node", SERVICE, "layers"], capture_output=True, text=True, timeout=60)
+        layers = json.loads((p.stdout or "").strip().splitlines()[-1]).get("layers")
+        if isinstance(layers, dict) and layers:
+            report["tenant_layers"] = {k: v for k, v in layers.items() if isinstance(k, str) and isinstance(v, str)}
+    except (OSError, ValueError, IndexError, AttributeError, subprocess.SubprocessError):
+        pass
     return report
 
 

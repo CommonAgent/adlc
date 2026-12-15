@@ -17,7 +17,7 @@ import { gunzipSync } from "node:zlib";
 import {
   LAYER_ADAPTER_BIN, LAYER_ADAPTER_MODULES, TENANT_READY_LINE, adapterDockerfile, buildConfig, envFor, install, platformSettings, readAnswers, readInstruction,
   meshStage, readLayer, resourcesFor, restart, retire, tenantBaseImage, tenantFile, tenantSettings, tryPlacement,
-  HARNESS_DOCKERFILE, harnessDockerfile, harnessImage,
+  HARNESS_DOCKERFILE, harnessDockerfile, harnessImage, buildInputsSha, tenantLayers,
 } from "../service.mjs";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -503,4 +503,40 @@ test("a harness try's harness is read by rule and refused in words", () => {
   bad({ files: { "plugin.json": "not json" } }, /is not JSON/);
   assert.throws(() => readInstruction(args({ harness: HARNESS, answers: undefined, descriptor: undefined }), T), /goes in with a try/);
   assert.throws(() => harnessImage(readFileSync(join(IMAGE, "bases", "tenant-harnesses.json"), "utf8"), "my-own-harness", "us-east1-docker.pkg.dev/example-tenants/tries"), /not a harness in the catalogue \(opencode, claude-agent-sdk\)/);
+});
+
+test("the layer each harness's tries are built on is reported by harness, and moves when an install's build inputs do", () => {
+  // The platform stamps a person's agent with it (deploy-executor.py host_report, tenant_layers), so an
+  // adapter or layer file change reaches every agent once without a new harness image tag.
+  const T = { ...S, tenant: tenantSettings(TRY_ENV) };
+  const catalogue = readFileSync(join(IMAGE, "bases", "tenant-harnesses.json"), "utf8");
+  const files = new Map([...layerFiles(), [join(IMAGE_DIR, "bases", "tenant-harnesses.json"), catalogue]]);
+  const deps = { settings: T, readFile: (p) => { if (!files.has(p)) throw new Error("not on this host"); return files.get(p); } };
+  const names = JSON.parse(catalogue).harnesses.map((h) => h.name);
+  const first = tenantLayers(deps);
+  assert.deepEqual(Object.keys(first).sort(), [...names].sort());
+  for (const sha of Object.values(first)) assert.match(sha, /^[0-9a-f]{64}$/);
+  assert.notEqual(first[names[0]], first[names[1]], "each harness's layer names its own harness image");
+  const ins = readInstruction(args({ harness: HARNESS, source: { repository: "https://github.com/vercel/vercel-plugin", path: "", commit: COMMIT } }), T);
+  const inputs = buildInputsSha(ins, deps);
+  assert.match(inputs, /^[0-9a-f]{64}$/);
+
+  // A changed file of the layer: every harness's layer moves, as the install's build inputs do.
+  files.set(join(IMAGE_DIR, "http-agent.mjs"), `${files.get(join(IMAGE_DIR, "http-agent.mjs"))}\n// fixed\n`);
+  const second = tenantLayers(deps);
+  for (const n of names) assert.notEqual(second[n], first[n], `${n} after a layer file changed`);
+  assert.notEqual(buildInputsSha(ins, deps), inputs);
+  assert.deepEqual(tenantLayers(deps), second, "and stays put while nothing changes");
+
+  // A new adapter image, the same harness image tags: it moves too.
+  const adapter = `${TRY_ENV.DM_TENANT_TRY_REGISTRY}/mesh-adapter@sha256:${"b".repeat(64)}`;
+  const T2 = { ...S, tenant: tenantSettings({ ...TRY_ENV, DM_TENANT_TRY_ADAPTER_IMAGE: adapter }) };
+  const third = tenantLayers({ ...deps, settings: T2 });
+  for (const n of names) assert.notEqual(third[n], second[n], `${n} on a new adapter image`);
+  assert.notEqual(buildInputsSha(readInstruction(args({ harness: HARNESS, source: { repository: "https://github.com/vercel/vercel-plugin", path: "", commit: COMMIT } }), T2), deps), buildInputsSha(ins, deps));
+
+  // A host that places no tries, or cannot read its catalogue, reports none.
+  assert.deepEqual(tenantLayers({ ...deps, settings: S }), {});
+  files.delete(join(IMAGE_DIR, "bases", "tenant-harnesses.json"));
+  assert.deepEqual(tenantLayers(deps), {});
 });
