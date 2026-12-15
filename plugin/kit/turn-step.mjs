@@ -60,7 +60,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
-export const TURN_STEP_VERSION = "1.0.0";
+export const TURN_STEP_VERSION = "1.0.1";
 export const TURN_FORMAT = "agentmesh-turn-v1";
 export const DOES = ["run", "answer", "ask"];
 export const ROOM_CONVERSATION = "room-conversation.md";
@@ -212,7 +212,7 @@ export function promptFor({ turn, me = {}, skills = [], earlier = [], see = [], 
     "- run: the message asks for work one of your skills does. When it changes earlier work (\"make it shorter\", \"they should be standing\", \"only from the last week\"), fill the inputs and the request with everything asked for that work so far, the change merged in, written out whole: never the change alone. When it asks for something new, work from the new message, keeping from earlier only what it asks to keep (\"another one of a dog\" keeps the kind of thing made, not its subject).",
     "- answer: the message asks about the conversation or your last output, thanks you, or asks how things stand. Answer in words from what is here; never make something up that is not here.",
     ...(allowAsk ? ["- ask: you cannot tell what the message wants: which work it means, or what to change. Ask one short question, and do no work."] : ["- You may not ask a question here: run or answer."]),
-    "- Fill only text inputs. Files a skill works on (a picture, a recording, a document) are found by the agent: the last one made, or the one the person sent.",
+    "- Fill only text inputs, each under its name exactly as listed, and every required one. Files a skill works on (a picture, a recording, a document) are found by the agent: the last one made, or the one the person sent.",
     "",
     "Your skills:",
     skillLines || "(none listed)",
@@ -244,6 +244,10 @@ export function parseAnswer(raw) {
 
 const said = (v) => (typeof v === "string" ? v.trim() : "");
 
+/** An input's name as a key: lower case, letters and digits only, without a
+ *  leading "the", "a", "an" or "your". */
+const keyOf = (name) => String(name).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().replace(/^(?:the|an|a|your) /, "").replace(/ /g, "");
+
 /** The answer checked against the skills: {ok: true, decision} or {ok: false, why}. */
 export function checkDecision(answer, skills, { allowAsk = true } = {}) {
   if (!answer) return { ok: false, why: "the model's answer is not a JSON object" };
@@ -259,14 +263,21 @@ export function checkDecision(answer, skills, { allowAsk = true } = {}) {
   if (!skill) return { ok: false, why: `the model chose the skill "${want || "none"}", which this agent does not have` };
   const given = answer.inputs && typeof answer.inputs === "object" && !Array.isArray(answer.inputs) ? answer.inputs : {};
   const inputs = {};
-  for (const i of skill.inputs.filter((x) => isText(x.kind))) {
-    const key = Object.keys(given).find((k) => k === i.name) ?? Object.keys(given).find((k) => k.toLowerCase() === i.name.toLowerCase());
+  const texts = skill.inputs.filter((x) => isText(x.kind));
+  for (const i of texts) {
+    // The name as written, else as the model shortened it: "change" or
+    // "The_Change" for "the change".
+    const key = Object.keys(given).find((k) => k === i.name) ?? Object.keys(given).find((k) => keyOf(k) === keyOf(i.name));
     const v = key === undefined ? "" : said(typeof given[key] === "number" ? String(given[key]) : given[key]);
     if (v) inputs[i.name] = v;
   }
-  const missing = skill.inputs.filter((i) => isText(i.kind) && i.required && !inputs[i.name]).map((i) => i.name);
+  // A skill with one text input is given the model's whole request when the
+  // model wrote that and left the input itself empty: it is the same words.
+  const whole = said(answer.request);
+  if (texts.length === 1 && !inputs[texts[0].name] && whole) inputs[texts[0].name] = whole;
+  const missing = texts.filter((i) => i.required && !inputs[i.name]).map((i) => i.name);
   if (missing.length) return { ok: false, why: `the model chose ${skill.id} and left its required input ${missing.join(", ")} empty` };
-  const request = said(answer.request) || Object.values(inputs).join("\n");
+  const request = whole || Object.values(inputs).join("\n");
   return { ok: true, decision: { do: "run", skill: skill.id, inputs, request, said: said(answer.said) } };
 }
 
