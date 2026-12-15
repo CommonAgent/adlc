@@ -64,7 +64,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
-export const TURN_STEP_VERSION = "1.1.0";
+export const TURN_STEP_VERSION = "1.1.1";
 export const TURN_FORMAT = "agentmesh-turn-v1";
 export const DOES = ["run", "answer", "ask"];
 export const ROOM_CONVERSATION = "room-conversation.md";
@@ -203,6 +203,7 @@ export function turnsAsWords(turns) {
  *  id named by it, and the pictures of the newest SEE_MAX of them. Pure. */
 export function earlierShown(earlier = []) {
   const items = (earlier ?? []).map((e) => (e && typeof e === "object" ? { id: said(e.id), line: said(e.line), image: e.image ?? null } : { id: "", line: said(e), image: null })).filter((e) => e.line);
+  // cut-ok: only the older pictures' images are left out; every output is still listed by id and line, the prompt names which pictures are attached, and the model asks when it cannot tell
   const pictured = items.filter((e) => e.id && e.image).slice(-SEE_MAX);
   return {
     lines: items.map((e) => `- ${e.id ? `[${e.id}] ` : ""}${e.line}`),
