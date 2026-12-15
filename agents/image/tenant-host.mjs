@@ -146,6 +146,10 @@ export const SESSION_RETRY = { failFloorMs: 250, failCeilingMs: 500 };
  *  container starts, then {"waiting": false, "reached": <bool>, "ms", "tries"}.
  *  Written by root only; readable by every user. */
 export const NETWORK_FILE = "/tmp/agentmesh-network.json";
+/** The same word for the adapter (its MESH_NETWORK_FILE), written once every
+ *  address it reaches first has answered (the mesh and the registrar), where
+ *  NETWORK_FILE is written once the mesh has. */
+export const ADAPTER_NETWORK_FILE = "/tmp/agentmesh-network-adapter.json";
 /** The longest the adapter waits for the mesh to take a connection; after it
  *  the adapter starts anyway, with its own retries. */
 export const NETWORK_WAIT_MS = 30_000;
@@ -161,14 +165,25 @@ export function hostPortOf(url) {
 
 /**
  * Whether host:port takes a TCP connection yet, tried until it does or
- * `capMs` runs out: a new connection every `everyMs`, each given `tryMs`;
- * the first to connect wins and every other is dropped. Nothing is sent on
- * it. Resolves { ok, ms, tries }; never rejects.
+ * `capMs` runs out: a new connection every `everyMs` for the first
+ * `fastMs`, then every `slowEveryMs`, each given `tryMs`; the first to
+ * connect wins and every other is dropped. Nothing is sent on it. Resolves
+ * { ok, ms, tries, failed }, `failed` counting the tries that got no answer
+ * in time ("no answer") and those refused, by their error code; never
+ * rejects.
+ *
+ * Why slower after the first seconds: every try holds one of the 64 ports
+ * Cloud NAT gives an instance for one address and port, for 30 s after a try
+ * that got no answer and two minutes after one that did. A quarter second
+ * apart for half a minute is 120 tries, and the tries after the 64th were
+ * refused at once (EHOSTUNREACH) on dev's tenant network, 2026-12-15, the
+ * same refusal the adapter's own connection to that address would then meet.
  */
-export function reachable(host, port, { everyMs = 250, tryMs = 3000, capMs = NETWORK_WAIT_MS, connect = netConnect } = {}) {
+export function reachable(host, port, { everyMs = 250, fastMs = 4000, slowEveryMs = 1000, tryMs = 3000, capMs = NETWORK_WAIT_MS, connect = netConnect } = {}) {
   const began = Date.now();
   return new Promise((resolve) => {
     const open = new Set();
+    const failed = {};
     let tries = 0;
     let done = false;
     let again = null;
@@ -176,10 +191,10 @@ export function reachable(host, port, { everyMs = 250, tryMs = 3000, capMs = NET
     const finish = (ok) => {
       if (done) return;
       done = true;
-      clearInterval(again);
+      clearTimeout(again);
       clearTimeout(cap);
       for (const s of open) { try { s.destroy(); } catch { /* gone */ } }
-      resolve({ ok, ms: Date.now() - began, tries });
+      resolve({ ok, ms: Date.now() - began, tries, failed });
     };
     const attempt = () => {
       if (done) return;
@@ -188,15 +203,53 @@ export function reachable(host, port, { everyMs = 250, tryMs = 3000, capMs = NET
       try { s = connect({ host, port }); } catch { return; }
       open.add(s);
       let t = null;
-      const drop = () => { clearTimeout(t); open.delete(s); try { s.destroy(); } catch { /* gone */ } };
-      t = setTimeout(drop, tryMs);
-      s.once("connect", () => { drop(); finish(true); });
-      s.once("error", drop);
+      const drop = (why) => {
+        clearTimeout(t);
+        if (!open.delete(s)) return;
+        try { s.destroy(); } catch { /* gone */ }
+        if (why && !done) failed[why] = (failed[why] ?? 0) + 1;
+      };
+      t = setTimeout(() => drop("no answer"), tryMs);
+      s.once("connect", () => { drop(null); finish(true); });
+      s.once("error", (e) => drop(String(e?.code ?? "refused")));
     };
-    again = setInterval(attempt, everyMs);
+    const next = () => {
+      attempt();
+      if (!done) again = setTimeout(next, Date.now() - began < fastMs ? everyMs : slowEveryMs);
+    };
     cap = setTimeout(() => finish(false), capMs);
-    attempt();
+    next();
   });
+}
+
+/** What came of the tries that failed, in a few words: "12 no answer, 1 EHOSTUNREACH". */
+export function failedWords(failed) {
+  return Object.entries(failed ?? {}).filter(([, n]) => n > 0).map(([why, n]) => `${n} ${why}`).join(", ");
+}
+
+/** How far apart the adapter opens its mesh connections while none has
+ *  opened (MESH_CONNECT_RACE_MS): a settled path answers in about 40 ms from
+ *  us-east1, so a connection with no answer after this is taken for one on a
+ *  path not yet set up. */
+export const CONNECT_RACE_MS = 300;
+
+/** Whether this layer's adapter waits for the host's network word itself
+ *  (MESH_NETWORK_FILE), so it can be started before the network answers; an
+ *  older one connects as it starts and is started only after the word. */
+export function adapterTakesNetworkWord(places, read = (f) => readFileSync(f, "utf8")) {
+  try { return read(join(places.modules, "..", "mesh-adapter.mjs")).includes("MESH_NETWORK_FILE"); } catch { return false; }
+}
+
+/** The adapter commands that settle who may reach the agent at first: none
+ *  when there is nobody to admit and no roster on file, because then the
+ *  adapter's defaults hold (a roster that is not there is its defaults, and
+ *  they keep everyone outside the mesh out: a2a block since 2026-09-08), and
+ *  each command is a whole adapter start, about a second of a starting
+ *  container's one CPU. Otherwise the default first, then each handle. */
+export function contactsToSettle(admit, rosterPresent) {
+  const handles = String(admit ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
+  if (!handles.length && !rosterPresent) return [];
+  return [["contacts", "default", "a2a", "block"], ...handles.map((h) => ["contacts", "admit", h])];
 }
 
 /** NETWORK_FILE written whole (a reader never sees half of it), readable by all. */
@@ -224,9 +277,12 @@ export function watchNetwork(url, { also = [], probe = reachable, write = writeN
   const at = hostPortOf(url);
   if (!at) return Promise.resolve({ ok: null, ms: 0, tries: 0 });
   write({ waiting: true });
-  const said = (what, a, r) => say(r.ok
-    ? `tenant host: ${what} (${a.host}:${a.port}) took a connection ${r.ms} ms after the host started trying (${r.tries} ${r.tries === 1 ? "try" : "tries"})`
-    : `tenant host: ${what} (${a.host}:${a.port}) took no connection in ${Math.round(r.ms / 1000)} s (${r.tries} tries); the adapter is started anyway, with its own retries`);
+  const said = (what, a, r) => {
+    const why = failedWords(r.failed);
+    say(r.ok
+      ? `tenant host: ${what} (${a.host}:${a.port}) took a connection ${r.ms} ms after the host started trying (${r.tries} ${r.tries === 1 ? "try" : "tries"}${why ? `; before it: ${why}` : ""})`
+      : `tenant host: ${what} (${a.host}:${a.port}) took no connection in ${Math.round(r.ms / 1000)} s (${r.tries} tries${why ? `: ${why}` : ""}); the adapter is started anyway, with its own retries`);
+  };
   const mesh = probe(at.host, at.port).then((r) => {
     write({ waiting: false, reached: r.ok, ms: r.ms, tries: r.tries });
     said("the mesh", at, r);
@@ -476,6 +532,7 @@ export function modelDoor({ send, to, timeoutMs = 200_000, log: say = log }) {
     req.setEncoding("utf8");
     req.on("data", (d) => { body += d; if (body.length > 1_000_000) req.destroy(); });
     req.on("end", async () => {
+      const began = Date.now();
       let out;
       try {
         const relay = relayRequestOf(req.method, req.url, req.headers, body);
@@ -490,6 +547,10 @@ export function modelDoor({ send, to, timeoutMs = 200_000, log: say = log }) {
       // the log in one line (status and reason, never the call's words), so
       // an agent that reports its model "unavailable" can be read from here.
       if (out.status >= 400) say(`tenant host: model door: ${out.status} ${modelDoorWhy(out.body)}`);
+      // Each call's length, through the mesh and back, in one line (never its
+      // words): against the gateway's own time for the call and the harness's
+      // turn, it says where a turn's time goes.
+      else say(`tenant host: model door: ${out.status} in ${Date.now() - began} ms`);
       res.writeHead(out.status, { "content-type": out.content_type });
       res.end(out.body);
     });
@@ -1079,6 +1140,10 @@ async function main() {
   // The mesh and the registrar, tried from now on (watchNetwork): a wake
   // starts the adapter once both take a connection.
   const network = watchNetwork(meshUrlOf(bundle.servers), { also: [["the registrar", process.env.PAN_REGISTRAR]] });
+  // The adapter's word: waiting until both have answered (an adapter started
+  // before then waits for it, mesh-adapter networkWord).
+  writeNetworkFile({ waiting: true }, ADAPTER_NETWORK_FILE);
+  void network.then((r) => writeNetworkFile({ waiting: false, reached: r.ok, ms: r.ms, tries: r.tries }, ADAPTER_NETWORK_FILE));
   const tenant = readTenantFile(existsSync(TENANT_FILE) ? readFileSync(TENANT_FILE, "utf8") : "{}");
   const places = adapterPlaces(tenant, process.env);
   const workUser = tenant.agent_user;
@@ -1126,12 +1191,21 @@ async function main() {
     // The environment's own addresses, when the deployment manager names them
     // (a try carries the public adapter, whose built-in ones are prod's).
     ...adapterAddresses(process.env),
+    // The mesh connection opened a few times a little apart and the first to
+    // open kept (an adapter that reads it: mesh-adapter racing-websocket.mjs):
+    // a new instance's first seconds behind Cloud NAT are patchy.
+    MESH_CONNECT_RACE_MS: String(CONNECT_RACE_MS),
   };
+  // Whether this layer's adapter waits for the host's network word itself
+  // (MESH_NETWORK_FILE, mesh-adapter networkWord; ADAPTER_NETWORK_FILE);
+  // read from its file once.
+  const takesWord = adapterTakesNetworkWord(places);
   // Each is a whole adapter command, about a second on a starting container:
   // run while the host goes on and the network is tried, and waited for
-  // before the adapter starts.
-  const contacts = [["contacts", "default", "a2a", "block"],
-    ...String(process.env.TENANT_ADMIT ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean).map((h) => ["contacts", "admit", h])];
+  // before the adapter starts. None at all when there is nobody to admit and
+  // no roster yet (contactsToSettle): the adapter's own defaults already keep
+  // everyone outside the mesh out.
+  const contacts = contactsToSettle(process.env.TENANT_ADMIT, existsSync(join(STATE_DIR, "admission.json")));
   const prepared = (async () => {
     for (const args of contacts) {
       const r = await asMesh(places.bin, args, meshEnv);
@@ -1175,13 +1249,16 @@ async function main() {
     // The work's own server, started at once (warmWork): what it reaches out
     // for waits for the network itself (NETWORK_FILE).
     warmWork({ entrypoint, baseEnv: process.env, tenant, agentDir: process.env.AGENT_DIR ?? "/opt/agent", user: workUser });
-    // The adapter, once its contacts are set and the mesh takes a connection.
+    // The adapter, once its contacts are set and the mesh takes a connection;
+    // an adapter that waits for this host's word itself (takesWord) is
+    // started at once, so its own start is done while the network is tried.
     await prepared;
-    await network;
+    if (!takesWord) await network;
     const waitedMs = Date.now() - t0;
     const adapter = spawn(places.bin, ["start", "--inbox", "--name", name, "--unattended"], {
-      env: meshEnv, uid: MESH_USER.uid, gid: MESH_USER.gid, stdio: ["ignore", "inherit", "inherit"],
+      env: { ...meshEnv, ...(takesWord ? { MESH_NETWORK_FILE: ADAPTER_NETWORK_FILE } : {}) }, uid: MESH_USER.uid, gid: MESH_USER.gid, stdio: ["ignore", "inherit", "inherit"],
     });
+    const networkMs = takesWord ? network.then((r) => r?.ms ?? null, () => null) : null;
     let exited = null;
     const died = new Promise((r) => adapter.on("exit", (code, signal) => { exited = String(signal ?? code); r(exited); }));
     const stopAdapter = async () => {
@@ -1230,7 +1307,8 @@ async function main() {
     }).start();
     const readyMs = Date.now() - t0;
     state = "serving";
-    log(`${READY_LINE} ${handle} (${cold ? `cold, ${Date.now() - bornAt} ms since the container started` : "warm"}; the adapter answered in ${readyMs} ms${waitedMs >= 50 ? `, ${waitedMs} ms of it waiting for its contacts and the network` : ""})`);
+    const netMs = networkMs ? await networkMs : null;
+    log(`${READY_LINE} ${handle} (${cold ? `cold, ${Date.now() - bornAt} ms since the container started` : "warm"}; the adapter answered in ${readyMs} ms${waitedMs >= 50 ? `, ${waitedMs} ms of it waiting for its contacts${takesWord ? "" : " and the network"}` : ""}${netMs !== null && cold ? `; it was started beside the wait for the network, which took ${netMs} ms` : ""})`);
     return {
       readyMs,
       died,

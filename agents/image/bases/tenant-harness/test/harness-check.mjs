@@ -243,13 +243,15 @@ async function newProcessesDuring(work) {
   try { return { result: await work(), started }; } finally { clearInterval(timer); for (const p of descendants() ?? []) if (!before.has(p)) started.add(p); }
 }
 
-/** Until the processes under this one stop changing (a spare the SDK starts behind a new session), at most 30 s. */
+/** Until the processes under this one stop changing (a spare the SDK starts
+ *  behind a new session, two seconds after its first turn ends:
+ *  claude-agent-sdk-run.mjs NEXT_SPARE_AFTER_MS), at least 4 s and at most 30 s. */
 async function settled() {
   let last = JSON.stringify([...(descendants() ?? [])].sort());
   for (let i = 0; i < 60; i++) {
     await new Promise((r) => setTimeout(r, 500));
     const now = JSON.stringify([...(descendants() ?? [])].sort());
-    if (now === last && i >= 3) return;
+    if (now === last && i >= 7) return;
     last = now;
   }
 }

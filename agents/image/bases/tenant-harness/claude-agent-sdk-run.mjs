@@ -151,13 +151,26 @@ export function finalWords(messages) {
 // its own: a Claude Code process with streaming input, which keeps what was
 // said and takes each new message as it comes. One spare process is started
 // ahead (the SDK's prewarm) and claimed by the next new conversation, so a new
-// conversation pays no start either; another spare is started behind it.
+// conversation pays no start either; another spare is started behind it
+// (when, below).
 // What the one-shot runner keeps is kept: the same options (optionsFor, with
 // the job folders' root granted), and only the final words as the reply.
 //
-// The spare connects the package's MCP servers as it starts, so it is started
-// once the network is up (`network`, harness-serve.mjs networkUp): a server
-// asked for before the container reaches the network is not reached.
+// The first spare is started at once, while the container waits for the
+// network, without the package's MCP servers: a server asked for before the
+// network answers is not reached, and Claude Code's own start (two to four
+// seconds of CPU on a starting container) needs no network. Once the network
+// is up (`network`, harness-serve.mjs networkUp) the first conversation is
+// opened ahead on it and the servers are added (setMcpServers), so the first
+// message finds a session with every server connected, as before, without
+// waiting for either. 2026-12-15, dev: the spare was started only after the
+// network, which took 4.2 s on a new instance, and its 3.7 s start then took
+// the one CPU from the adapter's, which was waiting for the network too, so
+// the first message was taken 10.7 s after the wake. A package made for Claude Code may bring MCP
+// servers of its own, which start with the process, so its spare still waits
+// for the network. The next spare is started a moment after the first turn
+// ends, not as the turn begins, where it took the one CPU from the turn and
+// the reply.
 //
 //   startLive(env, { log, network }) -> { open() -> session, stop(), harness, startedMs }
 //   session.send(prompt, { timeoutMs }) -> { ok, text, errors, steps, tools, firstStepMs }
@@ -233,46 +246,127 @@ export function liveSession(q, queue, { log = () => {} } = {}) {
   };
 }
 
-export async function startLive(env, { log = (s) => process.stderr.write(`${s}\n`), sdk = null, network = null } = {}) {
+/** How long after a session's first turn ends the next spare is started:
+ *  after the reply has gone, so the two do not share the CPU. */
+export const NEXT_SPARE_AFTER_MS = 2000;
+
+export async function startLive(env, { log = (s) => process.stderr.write(`${s}\n`), sdk = null, network = null, later = (ms, fn) => { const t = setTimeout(fn, ms); t.unref?.(); } } = {}) {
   if (!env.ANTHROPIC_BASE_URL) throw new Error("ANTHROPIC_BASE_URL is not set, so there is no model door to call");
   const { query, prewarm } = sdk ?? await import("@anthropic-ai/claude-agent-sdk");
   const options = { ...optionsFor(env), stderr: (d) => process.stderr.write(d) };
+  const servers = options.mcpServers ?? {};
+  const named = Object.keys(servers);
+  const ownServers = Boolean(options.plugins?.length);
   const began = Date.now();
+  let stopped = false;
   let spare = null;
-  const warm = async () => {
+  let warming = null;
+  const warm = async (opts) => {
     if (typeof prewarm !== "function") return null;
-    try { return await prewarm({ options }); } catch (e) { log(`claude-agent-sdk live: no spare process (${e?.message ?? e}); a new conversation starts its own`); return null; }
+    try { return await prewarm({ options: opts }); } catch (e) { log(`claude-agent-sdk live: no spare process (${e?.message ?? e}); a new conversation starts its own`); return null; }
   };
-  if (network) await network;
-  spare = await warm();
+  /** A spare claimed for a conversation with its prompt still to come. */
+  const claimOf = async (s, queue) => {
+    const q = s.claim({ prompt: queue, options: { cwd: options.cwd, model: options.model } });
+    try { await s.claimed; } catch (e) { if (!String(e?.message ?? "").startsWith("option_not_applied")) throw e; }
+    return q;
+  };
+  /** The package's MCP servers added to a claimed session; the names that did not connect. */
+  const addServers = async (q) => {
+    const r = await q.setMcpServers(servers);
+    return Object.keys(r?.errors ?? {});
+  };
+  // Opened ahead: the first conversation, claimed once the network is up and
+  // given the MCP servers, its first message still to come. Null when there
+  // is nothing to open ahead (no servers to add: the spare is enough).
+  let ahead = null;
+  if (named.length && !ownServers) {
+    const first = await warm({ ...options, mcpServers: {} });
+    if (first) {
+      ahead = (async () => {
+        if (network) await network;
+        const t = Date.now();
+        const queue = inputQueue();
+        let q = null;
+        try {
+          q = await claimOf(first, queue);
+          if (typeof q.setMcpServers !== "function") throw new Error("this SDK cannot add MCP servers to a session");
+          const failed = await addServers(q);
+          log(`claude-agent-sdk live: the first conversation was opened ahead in ${Date.now() - t} ms once the network was up, with its MCP servers (${named.join(", ")})${failed.length ? `; ${failed.join(", ")} did not connect and are asked for again when it is used` : ""}`);
+          return { q, queue, failed };
+        } catch (e) {
+          log(`claude-agent-sdk live: the first conversation could not be opened ahead (${e?.message ?? e}); it starts as any other`);
+          queue.end();
+          try { (q ?? first).close?.(); } catch { /* gone */ }
+          return null;
+        }
+      })();
+    } else if (network) {
+      // No spare to open ahead: a conversation started from nothing connects
+      // its servers as it starts, so nothing starts before the network.
+      await network;
+    }
+  } else {
+    if (network && (named.length || ownServers)) await network;
+    spare = await warm(options);
+  }
   const startedMs = Date.now() - began;
+  // The next spare, with every server (the network is up by the time a turn has ended).
+  const warmNext = () => {
+    if (stopped || spare || warming) return;
+    warming = warm(options).then((n) => { warming = null; if (spare || stopped) n?.close?.(); else spare = n; });
+  };
+  const withNext = (session) => {
+    let asked = false;
+    const send = session.send;
+    session.send = async (...a) => {
+      const r = await send(...a);
+      if (!asked) { asked = true; later(NEXT_SPARE_AFTER_MS, warmNext); }
+      return r;
+    };
+    return session;
+  };
   return {
     harness: "claude-agent-sdk",
     startedMs,
     alive: () => true,
     async open() {
+      if (ahead) {
+        const got = await ahead;
+        ahead = null;
+        if (got) {
+          if (got.failed.length) {
+            try {
+              const still = await addServers(got.q);
+              if (still.length) log(`claude-agent-sdk live: MCP server(s) ${still.join(", ")} still did not connect; the conversation goes on without them`);
+            } catch { /* goes on as it is */ }
+          }
+          return withNext(liveSession(got.q, got.queue, { log }));
+        }
+      }
       let queue = inputQueue();
       let q = null;
       const s = spare;
       spare = null;
       if (s) {
         try {
-          q = s.claim({ prompt: queue, options: { cwd: options.cwd, model: options.model } });
-          await s.claimed;
+          q = await claimOf(s, queue);
         } catch (e) {
-          if (!String(e?.message ?? "").startsWith("option_not_applied")) {
-            log(`claude-agent-sdk live: the spare could not be claimed (${e?.message ?? e}); starting the session afresh`);
-            q = null;
-            queue = inputQueue();
-          }
+          log(`claude-agent-sdk live: the spare could not be claimed (${e?.message ?? e}); starting the session afresh`);
+          q = null;
+          queue = inputQueue();
         }
       }
       if (!q) q = query({ prompt: queue, options });
-      // The next new conversation's spare, started behind this one.
-      void warm().then((n) => { if (spare) n?.close?.(); else spare = n; });
-      return liveSession(q, queue, { log });
+      return withNext(liveSession(q, queue, { log }));
     },
-    stop() { try { spare?.close?.(); } catch { /* gone */ } spare = null; },
+    stop() {
+      stopped = true;
+      try { spare?.close?.(); } catch { /* gone */ }
+      spare = null;
+      void ahead?.then((got) => { if (got) { got.queue.end(); try { got.q.close?.(); } catch { /* gone */ } } });
+      ahead = null;
+    },
   };
 }
 

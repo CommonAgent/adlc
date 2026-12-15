@@ -309,18 +309,111 @@ test("opencode: the first conversation's session and opencode's lazy parts are m
   oc.close();
 });
 
-test("Claude Agent SDK: the spare process, which connects the MCP servers, starts only once the network is up", async () => {
+/** A stand-in for the Agent SDK's prewarm and query: what is asked of it is
+ *  recorded in `events`, and a claimed session answers each message it reads
+ *  from its prompt. `setMcp: false` stands in for an SDK whose sessions
+ *  cannot take servers. */
+function fakeSdk(events, { setMcp = true, failOnce = [] } = {}) {
+  const session = (prompt) => {
+    const q = (async function* () {
+      for await (const m of prompt) {
+        events.push(`turn:${m.message.content}`);
+        yield { type: "assistant", message: { content: [{ type: "text", text: `Answer to ${m.message.content}` }] } };
+        yield { type: "result", subtype: "success", is_error: false };
+      }
+    })();
+    let failing = [...failOnce];
+    if (setMcp) q.setMcpServers = async (servers) => { events.push(`setMcpServers:${Object.keys(servers).join(",")}`); const errors = Object.fromEntries(failing.map((n) => [n, "not reached"])); failing = []; return { added: Object.keys(servers), removed: [], errors }; };
+    q.close = () => events.push("close");
+    return q;
+  };
+  return {
+    query: ({ prompt, options }) => { events.push(`query:${Object.keys(options.mcpServers ?? {}).join(",")}`); return session(prompt); },
+    prewarm: async ({ options }) => {
+      events.push(`prewarm:${Object.keys(options.mcpServers ?? {}).join(",")}`);
+      return {
+        claimed: Promise.resolve({}),
+        claim: ({ prompt, options: o }) => { events.push(`claim:${o.model}`); return session(prompt); },
+        close: () => events.push("spare closed"),
+      };
+    },
+  };
+}
+const sdkPackage = ({ mcp = true, claudePlugin = false } = {}) => {
+  const pkg = tmp("sdk-pkg-");
+  if (mcp) writeFileSync(join(pkg, "mcp.json"), JSON.stringify({ mcpServers: { agentmesh: { type: "http", url: "https://api.dev.agentmesh.ai/v1/mcp" } } }));
+  if (claudePlugin) { mkdirSync(join(pkg, ".claude-plugin")); writeFileSync(join(pkg, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "p" })); }
+  return { ANTHROPIC_BASE_URL: "http://127.0.0.1:8790", AGENT_PACKAGE: pkg, HARNESS_MODEL: "house-stack" };
+};
+
+test("Claude Agent SDK: the first spare starts at once without the MCP servers; once the network is up the first conversation is opened ahead and given them", async () => {
   const events = [];
   let up;
   const network = new Promise((r) => { up = r; });
-  const sdk = { query: () => ({}), prewarm: async () => { events.push("prewarm"); return { close() {} }; } };
-  const started = startSdk({ ANTHROPIC_BASE_URL: "http://127.0.0.1:8790", AGENT_PACKAGE: tmp("sdk-pkg-") }, { sdk, network, log: () => {} });
-  await new Promise((r) => setTimeout(r, 50));
-  assert.deepEqual(events, [], "no spare before the network");
+  const laters = [];
+  const h = await startSdk(sdkPackage(), { sdk: fakeSdk(events), network, log: () => {}, later: (ms, fn) => laters.push({ ms, fn }) });
+  assert.deepEqual(events, ["prewarm:"], "the spare started before the network, with no server to reach");
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(events, ["prewarm:"], "nothing that reaches out before the network");
   events.push("network");
-  up({ up: true, waitedMs: 50 });
+  up({ up: true, waitedMs: 4500 });
+  const s = await h.open();
+  assert.deepEqual(events, ["prewarm:", "network", "claim:house-stack", "setMcpServers:agentmesh"], "claimed and given its servers once the network was up, before the first message");
+  const a = await s.send("Hi");
+  assert.equal(a.text, "Answer to Hi");
+  assert.equal(laters.length, 1, "the next spare is asked for once the first turn has ended");
+  assert.equal(laters[0].ms, 2000, "a moment after it, not during it");
+  assert.ok(!events.includes("prewarm:agentmesh"), "and not before");
+  await s.send("Thanks");
+  assert.equal(laters.length, 1, "once per session");
+  laters[0].fn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(events.filter((e) => e === "prewarm:agentmesh").length, 1, "the next spare carries every server");
+  const second = await h.open();
+  assert.equal(events.at(-1), "claim:house-stack", "the next conversation claims it");
+  assert.equal((await second.send("Again")).text, "Answer to Again");
+  h.stop();
+});
+
+test("Claude Agent SDK: a server that did not connect ahead is asked for again when the conversation opens", async () => {
+  const events = [];
+  const lines = [];
+  const h = await startSdk(sdkPackage(), { sdk: fakeSdk(events, { failOnce: ["agentmesh"] }), network: Promise.resolve({ up: true }), log: (l) => lines.push(l), later: () => {} });
+  const s = await h.open();
+  assert.deepEqual(events.filter((e) => e.startsWith("setMcpServers")), ["setMcpServers:agentmesh", "setMcpServers:agentmesh"]);
+  assert.match(lines.join("\n"), /agentmesh did not connect and are asked for again when it is used/);
+  assert.equal((await s.send("Hi")).text, "Answer to Hi");
+  h.stop();
+});
+
+test("Claude Agent SDK: an SDK whose sessions cannot take servers starts the first conversation with them, after the network", async () => {
+  const events = [];
+  const h = await startSdk(sdkPackage(), { sdk: fakeSdk(events, { setMcp: false }), network: Promise.resolve({ up: true }), log: () => {}, later: () => {} });
+  const s = await h.open();
+  assert.deepEqual(events, ["prewarm:", "claim:house-stack", "close", "query:agentmesh"], "the claimed spare is let go and the session started with every server");
+  assert.equal((await s.send("Hi")).text, "Answer to Hi");
+  h.stop();
+});
+
+test("Claude Agent SDK: with no MCP servers the spare needs no network; a package made for Claude Code still waits for it", async () => {
+  const events = [];
+  let up;
+  const never = new Promise(() => {});
+  const plain = await startSdk(sdkPackage({ mcp: false }), { sdk: fakeSdk(events), network: never, log: () => {}, later: () => {} });
+  assert.deepEqual(events, ["prewarm:"], "started at once, whatever the network");
+  const s = await plain.open();
+  assert.equal(events.at(-1), "claim:house-stack");
+  assert.equal((await s.send("Hi")).text, "Answer to Hi");
+  plain.stop();
+  const pluginEvents = [];
+  const network = new Promise((r) => { up = r; });
+  const started = startSdk(sdkPackage({ claudePlugin: true }), { sdk: fakeSdk(pluginEvents), network, log: () => {}, later: () => {} });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(pluginEvents, [], "a plugin's own servers start with the process, so nothing before the network");
+  pluginEvents.push("network");
+  up({ up: true });
   (await started).stop();
-  assert.deepEqual(events, ["network", "prewarm"]);
+  assert.deepEqual(pluginEvents.slice(0, 2), ["network", "prewarm:agentmesh"], "its spare after the network, with every server");
 });
 
 test("http-agent logs how long the agent's own server took, with its timing in numbers and plain words only", () => {
