@@ -618,29 +618,64 @@ test("the mesh's address gives the host and port the adapter connects to", () =>
   assert.equal(hostPortOf("not an address"), null);
 });
 
-test("the mesh is tried with a new connection every quarter second until one is taken; every other is dropped", async () => {
-  // Nothing answers for the first ~0.6 s, as a starting container's network; then the port takes connections.
+/**
+ * The network tests run on the test's clock, not the machine's: reachable's
+ * timers and Date.now() move together, a step at a time, and each step's
+ * work is done before the next. On the machine's clock a timer can fire while
+ * Date.now() still reads a millisecond short of it (libuv starts a timer from
+ * the loop's cached time), so a cap of 400 ms once read 399 (AgentMesh main,
+ * 402bef1fd).
+ */
+const NETWORK_CLOCK = { apis: ["setTimeout", "setInterval", "Date"] };
+async function advance(t, ms, step) {
+  for (let gone = 0; gone < ms; gone += step) {
+    t.mock.timers.tick(step);
+    await new Promise((r) => setImmediate(r));
+  }
+}
+
+test("the mesh is tried with a new connection every quarter second until one is taken; every other is dropped", async (t) => {
+  // Nothing answers for the first 0.6 s, as a starting container's network; then a connection is taken.
+  t.mock.timers.enable(NETWORK_CLOCK);
   const log = { asked: 0, dropped: 0 };
-  const server = netServer((c) => c.destroy());
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  const port = server.address().port;
   const began = Date.now();
-  const connect = (o) => (Date.now() - began < 600 ? unanswered(log)() : netConnectReal(o));
-  const r = await reachable("127.0.0.1", port, { everyMs: 100, tryMs: 3000, capMs: 5000, connect });
-  server.close();
-  assert.equal(r.ok, true);
-  assert.ok(r.ms >= 550 && r.ms < 1500, `found within a try of the network coming up (${r.ms} ms)`);
-  assert.ok(r.tries >= 6, "a new connection each time, not one left to the kernel's retries");
+  const taken = () => { const s = new EventEmitter(); s.destroy = () => {}; process.nextTick(() => s.emit("connect")); return s; };
+  const connect = () => (Date.now() - began < 600 ? unanswered(log)() : taken());
+  let r = null;
+  const found = reachable("mesh.dev.agentmesh.ai", 4443, { everyMs: 100, tryMs: 3000, capMs: 5000, connect }).then((x) => { r = x; });
+  await advance(t, 500, 100);
+  assert.equal(r, null, "nothing taken while the network is not up");
+  await advance(t, 100, 100);
+  await found;
+  assert.deepEqual(r, { ok: true, ms: 600, tries: 7 }, "found on the first try after the network came up");
+  assert.equal(log.asked, 6, "a new connection each time, not one left to the kernel's retries");
   assert.equal(log.dropped, log.asked, "every unanswered one dropped once one was taken");
 });
 
-test("a mesh that takes no connection is given up on after the cap, and nothing waits longer", async () => {
+test("a real port that takes connections is found, and the connection is closed", async () => {
+  const server = netServer((c) => c.destroy());
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const r = await reachable("127.0.0.1", server.address().port, { everyMs: 100, tryMs: 3000, capMs: 30_000, connect: netConnectReal });
+  server.close();
+  assert.equal(r.ok, true);
+  assert.ok(r.tries >= 1);
+});
+
+test("a mesh that takes no connection is given up on at the cap, and nothing waits longer", async (t) => {
+  t.mock.timers.enable(NETWORK_CLOCK);
   const log = { asked: 0, dropped: 0 };
-  const r = await reachable("10.255.255.1", 4443, { everyMs: 50, tryMs: 1000, capMs: 400, connect: unanswered(log) });
+  let r = null;
+  const gaveUp = reachable("10.255.255.1", 4443, { everyMs: 50, tryMs: 1000, capMs: 400, connect: unanswered(log) }).then((x) => { r = x; });
+  await advance(t, 399, 1);
+  assert.equal(r, null, "still trying a millisecond before the cap");
+  await advance(t, 1, 1);
+  await gaveUp;
   assert.equal(r.ok, false);
-  // A timer may fire a millisecond before Date.now() says its time is up (CI, 2026-12-15: 399 ms).
-  assert.ok(r.ms >= 390 && r.ms < 1000, `gave up at the cap (${r.ms} ms)`);
-  assert.equal(log.dropped, log.asked);
+  assert.equal(r.ms, 400, "given up at the cap");
+  assert.ok(r.tries >= 8, `a new connection every 50 ms until then (${r.tries})`);
+  assert.equal(log.dropped, log.asked, "every one dropped");
+  t.mock.timers.tick(5000);
+  assert.equal(log.asked, r.tries, "nothing tried after giving up");
 });
 
 test("the work is told to wait for the network, then what came of it; the file is written whole", async () => {
