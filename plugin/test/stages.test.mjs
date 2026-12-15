@@ -273,11 +273,25 @@ async function codeFolder() {
   return dir;
 }
 
-test("Code passes when the suite passes, every script is noticed blanked, and the packer accepts", async () => {
+/** The follow-up check, answered as passed: the digest's own tests are about the rest of the gate. */
+const followsUp = () => [];
+
+test("Code passes when the suite passes, every script is noticed blanked, the packer accepts, and the agent takes a follow-up", async () => {
   const dir = await codeFolder();
   try {
     writeFileSync(join(dir, "scripts", "topic-digest.mjs"), SCRIPT);
-    assert.deepEqual(codeProblems(dir, null, { packer: accepts }), []);
+    assert.deepEqual(codeProblems(dir, null, { packer: accepts, followUps: followsUp }), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("an agent people start that does each message alone does not pass Code, and is told to use the shared follow-up module", async () => {
+  const dir = await codeFolder();
+  try {
+    writeFileSync(join(dir, "scripts", "topic-digest.mjs"), SCRIPT);
+    const p = codeProblems(dir, null, { packer: accepts });
+    assert.equal(p.length, 1, p.join("\n"));
+    assert.match(p[0], /^hn-digest \(topic-digest\) ignores a follow-up: asked "Make it shorter, and keep the rest as it was\." after answering "A first piece of work for the Quillmere team: Topic digest", it answered "A digest about Make it shorter/);
+    assert.match(p[0], /Copy \.adlc\/follow-up\.mjs into scripts\/ as it stands and import it/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -334,7 +348,7 @@ test("the code is judged only once the tests pass; then the tests are fixed, and
   const dir = await codeFolder();
   try {
     writeFileSync(join(dir, "scripts", "topic-digest.mjs"), SCRIPT);
-    const r = await buildGates(dir, lockOf(dir), { packer: accepts });
+    const r = await buildGates(dir, lockOf(dir), { packer: accepts, followUps: followsUp });
     assert.deepEqual(r.problems, [], r.problems.join("\n"));
     assert.ok(r.lock.tests_fixed, "the tests became fixed when the code was judged");
     assert.ok(`test/f1-topic-digest.test.mjs` in r.lock.digests);
