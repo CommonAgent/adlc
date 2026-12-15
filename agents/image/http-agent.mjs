@@ -711,13 +711,17 @@ export async function answerOne(env = process.env, { pollMs = POLL_MS, startWait
     // The words, and the files the message carries.
     let text = String(entry?.text ?? "").trim();
     let { got, missing } = messageFiles(entry);
-    // An agent that takes no files is asked with the words alone, and the
-    // reply says in one line which files it did not read. Only a message of
-    // files and no words is left with nothing to ask.
+    // An agent that takes no files is asked with the words alone, told first
+    // which files came that it cannot open (so it works from their names and
+    // never asks for them again), and the reply says in one line which files
+    // were not opened. Only a message of files and no words is left with
+    // nothing to ask.
     if (got.length && !answers.attach) {
+      const one = got.length === 1;
       const names = got.map((f) => f.name).join(", ");
-      if (!text) throw new NoAnswer(`This agent takes no files and the message has no words, so there was nothing to ask it: ${names} ${got.length === 1 ? "was" : "were"} not read. Say in words what you want.`);
-      notes.push(`This agent takes no files, so it did not read ${names}.`);
+      if (!text) throw new NoAnswer(`${names} ${one ? "was" : "were"} sent with no words, and ${one ? "it" : "they"} could not be opened here, so there was nothing to ask. Say in words what you want.`);
+      text = `${names} came with this message and cannot be opened here; the person sees ${one ? "it" : "them"}. Work from ${one ? "its name" : "their names"} and the words below.\n\n${text}`;
+      notes.push(`${names} could not be opened here, so this answer works from the words.`);
       got = [];
     }
     if (!text && !got.length) throw new NoAnswer("The message has no words and no files, so there was nothing to ask the agent.");
