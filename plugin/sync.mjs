@@ -53,10 +53,11 @@ export const REFERENCES = {
   "image/emit-image.mjs": "agents/image/emit-image.mjs",
   "image/one-message.mjs": "agents/image/one-message.mjs",
   "image/check-lockfile.mjs": "agents/image/check-lockfile.mjs",
-  // The shared follow-up module, which a build copies into scripts/ as it
-  // stands for an agent people talk to, and the check the Code gate runs to
-  // see that the agent takes a follow-up (stages.mjs, codeProblems).
-  "follow-up.mjs": "agents/package-maker/shared/follow-up.mjs",
+  // The shared turn step, which a build copies into scripts/ as it stands for
+  // an agent people talk to (its model decides what each message asks), and
+  // the check the Code gate runs to see that the agent takes a follow-up
+  // (stages.mjs, codeProblems).
+  "turn-step.mjs": "agents/package-maker/shared/turn-step.mjs",
   "follow-ups.mjs": "checks/follow-ups.mjs",
   "common-agent-pin.json": "standards/common-agent-pin.json",
   "stages.json": "standards/stages.json",

@@ -362,7 +362,7 @@ export function testProblems(dir, _lock, { spawn } = {}) {
 // ---------- Code ----------
 
 /** What the Code gate says about an agent that ignores a follow-up: what to do in a build folder. */
-export const FOLLOW_UP_FIX = "A work room sends this agent every message as a new job, with the turn context (its own earlier exchanges in the room). Copy .adlc/follow-up.mjs into scripts/ as it stands and import it: readTurnContext gives the last output and the request behind it, classify says whether the message changes it, asks something new, asks about it, or is thanks or a status question, and the work gets the original request with the change. The skill's section \"When people talk to the agent\" says how";
+export const FOLLOW_UP_FIX = "A work room sends this agent every message as a new job, with the room's conversation (room-conversation.md). Let its model decide what the message asks: copy .adlc/turn-step.mjs into scripts/ as it stands and import it. readTurn reads the conversation and the message, decideTurn hands them with the agent's skills to its own model once, and the agent runs the skill it chose with everything asked so far merged in, answers in words, or asks the question back, and does no work on a message it could not tell. The skill's section \"When people talk to the agent\" says how";
 
 /** The Code gate: nothing fixed changed (checked before any gate),
  *  the whole suite passes over the real scripts, each script the agent's

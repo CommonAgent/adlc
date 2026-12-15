@@ -99,16 +99,17 @@ it writes is always the current names.
   `MODEL_KEY` and `MODEL_PROTOCOL` on every call and writes no address of its
   own. A prompt is a string, or a list of text and picture parts. A package that calls a model carries a byte-identical copy as
   `scripts/model-caller.mjs`, and `model-caller.test.mjs` holds every copy to
-  this one. And it holds `follow-up.mjs`, the one way a package people talk
-  to reads a follow-up: from the turn context a work room hands every turn
-  (the room's conversation, and the agent's own earlier exchanges as
-  `conversation.json`), it says whether a message is a change to the last
-  output, a new request, a question about it, chat or a status question, by
-  Media Maker 0.1.5's fixed rules made general, and hands over the original
-  request with the change. A process step and a one-shot call are read as
-  before. A package carries a byte-identical copy as `scripts/follow-up.mjs`;
-  `follow-up.test.mjs` tests it, and the ADLC kit carries it as
-  `.adlc/follow-up.mjs`.
+  this one. And it holds `turn-step.mjs`, the one way a package people talk
+  to takes a message: the agent's own model reads the room's conversation,
+  the agent's earlier outputs and the requests behind them, its skills and
+  the new message, once, and decides to run a skill (with everything asked
+  so far merged in), answer in words, or ask one question back. The code
+  checks the choice against the skill list, asks once more after a bad
+  answer, and then asks the person to send it again rather than guess. A
+  process step and a one-off message make no call and are worked as before.
+  A package carries a byte-identical copy as `scripts/turn-step.mjs`;
+  `turn-step.test.mjs` tests it, and the ADLC kit carries it as
+  `.adlc/turn-step.mjs`.
 - `AGENTS.md` is the instructions the agent's harness reads.
 - `host/` holds the agent's descriptor and listing, and the brain and pack
   script templates for a fleet host.
@@ -247,7 +248,7 @@ with its check id. `test_options.py` pins them.
 
 ```sh
 python3 build.py ../publisher ./out
-node --test connection.test.mjs request.test.mjs model-caller.test.mjs follow-up.test.mjs
+node --test connection.test.mjs request.test.mjs model-caller.test.mjs turn-step.test.mjs
 AGENTMESH_ENV=example python3 -m unittest test_build test_pack
 ```
 
