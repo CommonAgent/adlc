@@ -94,8 +94,8 @@ export function fileOf(f) {
   return { path, name: sentName(path), media_type: media_type || null };
 }
 
-const readJson = (path) => { try { return JSON.parse(readFileSync(path, "utf8").replace(/^﻿/, "")); } catch { return null; } };
-const readText = (path) => { try { return readFileSync(path, "utf8").replace(/^﻿/, ""); } catch { return ""; } };
+const readJson = (path) => { try { return JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, "")); } catch { return null; } };
+const readText = (path) => { try { return readFileSync(path, "utf8").replace(/^\uFEFF/, ""); } catch { return ""; } };
 
 /**
  * conversation.json as the host handed it, each file its turns carried with
