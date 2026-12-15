@@ -211,20 +211,36 @@ export function writeNetworkFile(said, file = NETWORK_FILE) {
 
 /**
  * The mesh tried from now on: the work told to wait (NETWORK_FILE), then told
- * what came of it. Resolves reachable()'s answer, or { ok: null } for an
- * address it cannot read, which nothing waits for.
+ * what came of it. The adapter's other first connections (`also`: the
+ * registrar it checks in with before it takes any mail) are tried beside it:
+ * a new instance can reach one address seconds before another (dev,
+ * 2026-12-15: in 2 of 8 cold wakes the check-in came 3.7 and 4.2 s after the
+ * adapter started, against 0.5 to 1 s in the others, as a connection asked for
+ * too early waits out the kernel's retries). Resolves the mesh's reachable()
+ * answer once every address has answered or run out of time, or { ok: null }
+ * for a mesh address it cannot read, which nothing waits for.
  */
-export function watchNetwork(url, { probe = reachable, write = writeNetworkFile, say = log } = {}) {
+export function watchNetwork(url, { also = [], probe = reachable, write = writeNetworkFile, say = log } = {}) {
   const at = hostPortOf(url);
   if (!at) return Promise.resolve({ ok: null, ms: 0, tries: 0 });
   write({ waiting: true });
-  return probe(at.host, at.port).then((r) => {
+  const said = (what, a, r) => say(r.ok
+    ? `tenant host: ${what} (${a.host}:${a.port}) took a connection ${r.ms} ms after the host started trying (${r.tries} ${r.tries === 1 ? "try" : "tries"})`
+    : `tenant host: ${what} (${a.host}:${a.port}) took no connection in ${Math.round(r.ms / 1000)} s (${r.tries} tries); the adapter is started anyway, with its own retries`);
+  const mesh = probe(at.host, at.port).then((r) => {
     write({ waiting: false, reached: r.ok, ms: r.ms, tries: r.tries });
-    say(r.ok
-      ? `tenant host: the mesh (${at.host}:${at.port}) took a connection ${r.ms} ms after the host started trying (${r.tries} ${r.tries === 1 ? "try" : "tries"})`
-      : `tenant host: the mesh (${at.host}:${at.port}) took no connection in ${Math.round(r.ms / 1000)} s (${r.tries} tries); the adapter is started anyway, with its own retries`);
+    said("the mesh", at, r);
     return r;
   });
+  const seen = new Set([`${at.host}:${at.port}`]);
+  const others = [];
+  for (const [what, url2] of also) {
+    const a = hostPortOf(url2);
+    if (!a || seen.has(`${a.host}:${a.port}`)) continue;
+    seen.add(`${a.host}:${a.port}`);
+    others.push(probe(a.host, a.port).then((r) => { said(what, a, r); return r; }));
+  }
+  return Promise.all([mesh, ...others]).then(([r]) => r);
 }
 export const TENANT_FILE = join(here, "tenant.json");
 export const DESCRIPTOR_TAG = "descriptor-statement-v1";
@@ -1060,9 +1076,9 @@ async function main() {
   if (!name || !handle) throw new Error("TENANT_AGENT_NAME and TENANT_AGENT_HANDLE are the deployment manager's to set, and are not set");
   if (!waker) throw new Error("TENANT_WAKER is the deployment manager's to set, and is not set, so nothing could wake this agent");
   const bundle = readBundle(raw);
-  // The mesh, tried from now on (watchNetwork): a wake starts the adapter
-  // once it takes a connection.
-  const network = watchNetwork(meshUrlOf(bundle.servers));
+  // The mesh and the registrar, tried from now on (watchNetwork): a wake
+  // starts the adapter once both take a connection.
+  const network = watchNetwork(meshUrlOf(bundle.servers), { also: [["the registrar", process.env.PAN_REGISTRAR]] });
   const tenant = readTenantFile(existsSync(TENANT_FILE) ? readFileSync(TENANT_FILE, "utf8") : "{}");
   const places = adapterPlaces(tenant, process.env);
   const workUser = tenant.agent_user;

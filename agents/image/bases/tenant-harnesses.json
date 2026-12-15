@@ -5,7 +5,7 @@
     {
       "name": "opencode",
       "version": "1.18.30",
-      "image": "{try.registry}/harness-opencode:1.18.30-8",
+      "image": "{try.registry}/harness-opencode:1.18.30-9",
       "bin": "/opt/harness/bin/harness",
       "reads": "Agent Plugins 1.0.0",
       "default": true,
@@ -14,7 +14,7 @@
     {
       "name": "claude-agent-sdk",
       "version": "0.3.323",
-      "image": "{try.registry}/harness-claude-agent-sdk:0.3.323-8",
+      "image": "{try.registry}/harness-claude-agent-sdk:0.3.323-9",
       "bin": "/opt/harness/bin/claude-agent-sdk-run.mjs",
       "reads": "Agent Plugins 1.0.0, and a Claude Code plugin's commands and sub-agents",
       "for_tools": ["Claude Code"],
