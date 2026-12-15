@@ -24,7 +24,16 @@
 //   - nothing leaves the container: the server listens on 127.0.0.1 only,
 //     behind a password made here, and calls models only through the door.
 //
-//   startLive(env, { log }) -> { open({ title }) -> session, stop(), harness, startedMs }
+// What a first message paid, it now pays as the agent wakes. opencode builds
+// its instance (its configuration, agents and commands, the MCP servers'
+// connections, the tools it gives the model) the first time a session asks
+// for it: about 4 of the 5 to 6 seconds a first answer took on a one-CPU
+// container (2026-12-15). startLive makes the first conversation's session
+// and reads those parts once while the adapter connects, after `network`
+// (harness-serve's: the MCP servers can be reached), so no MCP server is
+// asked for before it can answer; open() takes that session.
+//
+//   startLive(env, { log, network }) -> { open({ title }) -> session, stop(), harness, startedMs, warm }
 //   session.send(prompt, { timeoutMs }) -> { ok, text, errors, steps, tools, firstStepMs }
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -33,6 +42,23 @@ const { configFor, namesModel } = await import("./opencode-config.mjs").catch(()
 
 export const DEFAULT_PORT = 4096;
 const START_TIMEOUT_MS = 60_000;
+const TITLE = "conversation";
+
+/** What opencode makes the first time it is asked, read once while the agent
+ *  wakes so that the first conversation does not wait for it: its
+ *  configuration, agents and commands, its MCP servers (connected by this
+ *  read), the tools it gives this model, its file search (the file watcher
+ *  and the project's index, which a first turn built: the largest part) and
+ *  its providers. Reads only: no model is called. Measured with opencode
+ *  1.18.30 on a laptop, the internet held as the tenant network holds it:
+ *  a first turn took 1.4 s more than the second without these, and the same
+ *  as the second with them. */
+export function warmReads(model) {
+  return ["/config", "/agent", "/command", "/mcp",
+    ...(model ? [`/experimental/tool?provider=${encodeURIComponent(model.providerID)}&model=${encodeURIComponent(model.modelID)}`] : []),
+    "/find/file?query=a", "/provider", "/config/providers"];
+}
+const WARM_READ_MS = 30_000;
 
 /** The configuration a live opencode is started with: the one-shot wrapper's,
  *  and its question tool denied, because nobody is there to answer it. */
@@ -118,7 +144,7 @@ function watchEvents(url, headers, onEvent, log) {
  * Refuses (throws) when the model is not one the configuration names: the
  * one-shot wrapper is the path that asks opencode about other models.
  */
-export async function startLive(env, { log = (s) => process.stderr.write(`${s}\n`), spawnImpl = spawn, bin = env.HARNESS_OPENCODE_BIN || "opencode" } = {}) {
+export async function startLive(env, { log = (s) => process.stderr.write(`${s}\n`), spawnImpl = spawn, bin = env.HARNESS_OPENCODE_BIN || "opencode", network = null } = {}) {
   const config = liveConfig(env);
   const model = modelOf(env);
   if (!model || !namesModel(config, env.AGENT_MODEL)) throw new Error(`a live opencode takes only the host's model gateway, and ${env.AGENT_MODEL || "no model"} is not it`);
@@ -171,40 +197,73 @@ export async function startLive(env, { log = (s) => process.stderr.write(`${s}\n
     }
   }, log);
 
+  /** A session of opencode's. A title of its own, so opencode makes no model
+   *  call to write one. */
+  const openSession = async (title) => {
+    const s = await call("POST", "/session", { title });
+    const id = s?.id;
+    if (!id) throw new Error("opencode made no session");
+    return {
+      id,
+      async send(prompt, { timeoutMs = 900_000 } = {}) {
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), timeoutMs);
+        const sent = Date.now();
+        let r;
+        try {
+          r = await call("POST", `/session/${id}/message`, { model, parts: [{ type: "text", text: prompt }] }, { signal: ac.signal });
+        } catch (e) {
+          if (ac.signal.aborted) {
+            await call("POST", `/session/${id}/abort`).catch(() => {});
+            return { ok: false, text: "", errors: [`the turn did not finish in ${Math.round(timeoutMs / 1000)} s`], steps: 0, tools: [], firstStepMs: null, timedOut: true };
+          }
+          return { ok: false, text: "", errors: [String(e?.message ?? e)], steps: 0, tools: [], firstStepMs: null };
+        } finally {
+          clearTimeout(timer);
+        }
+        const userId = r?.info?.parentID;
+        const all = await call("GET", `/session/${id}/message`).catch(() => null);
+        const out = finalWordsOf(all ?? [{ info: { id: userId, role: "user" }, parts: [] }, r], userId);
+        return { ok: out.errors.length === 0 || !!out.text, text: out.text, errors: out.errors, steps: out.steps, tools: out.tools, firstStepMs: out.firstAt ? out.firstAt - sent : null };
+      },
+      async close() { await call("DELETE", `/session/${id}`).catch(() => {}); },
+    };
+  };
+
+  // The first conversation's session and opencode's instance, made now
+  // (warmReads). The session is open()'s as soon as it is made, the reads
+  // going on beside a first turn that comes sooner. A failure costs only
+  // the time it took: open() then makes the session itself, and opencode
+  // builds what the reads did not.
+  const warm = { ms: null, reads: 0, failed: null };
+  let spare = (async () => {
+    if (network) await network;
+    const at = Date.now();
+    const s = await openSession(TITLE);
+    void Promise.all(warmReads(model).map((p) => call("GET", p, undefined, { signal: AbortSignal.timeout(WARM_READ_MS) }).then(() => true, () => false)))
+      .then((read) => { warm.reads = read.filter(Boolean).length; warm.ms = Date.now() - at; });
+    return s;
+  })().catch((e) => {
+    warm.failed = String(e?.message ?? e);
+    log(`opencode-live: no session made ahead (${warm.failed}); the first conversation makes its own`);
+    return null;
+  });
+
   return {
     harness: "opencode",
     startedMs,
+    warm,
     alive: () => exited === null,
-    async open({ title = "conversation" } = {}) {
-      // A title of its own, so opencode makes no model call to write one.
-      const s = await call("POST", "/session", { title });
-      const id = s?.id;
-      if (!id) throw new Error("opencode made no session");
-      return {
-        id,
-        async send(prompt, { timeoutMs = 900_000 } = {}) {
-          const ac = new AbortController();
-          const timer = setTimeout(() => ac.abort(), timeoutMs);
-          const sent = Date.now();
-          let r;
-          try {
-            r = await call("POST", `/session/${id}/message`, { model, parts: [{ type: "text", text: prompt }] }, { signal: ac.signal });
-          } catch (e) {
-            if (ac.signal.aborted) {
-              await call("POST", `/session/${id}/abort`).catch(() => {});
-              return { ok: false, text: "", errors: [`the turn did not finish in ${Math.round(timeoutMs / 1000)} s`], steps: 0, tools: [], firstStepMs: null, timedOut: true };
-            }
-            return { ok: false, text: "", errors: [String(e?.message ?? e)], steps: 0, tools: [], firstStepMs: null };
-          } finally {
-            clearTimeout(timer);
-          }
-          const userId = r?.info?.parentID;
-          const all = await call("GET", `/session/${id}/message`).catch(() => null);
-          const out = finalWordsOf(all ?? [{ info: { id: userId, role: "user" }, parts: [] }, r], userId);
-          return { ok: out.errors.length === 0 || !!out.text, text: out.text, errors: out.errors, steps: out.steps, tools: out.tools, firstStepMs: out.firstAt ? out.firstAt - sent : null };
-        },
-        async close() { await call("DELETE", `/session/${id}`).catch(() => {}); },
-      };
+    async open({ title = TITLE } = {}) {
+      // The session made ahead, taken once: claimed before it is awaited, so
+      // two conversations never share it.
+      const ahead = title === TITLE ? spare : null;
+      if (ahead) {
+        spare = null;
+        const s = await ahead;
+        if (s) return s;
+      }
+      return openSession(title);
     },
     stop() {
       unwatch();

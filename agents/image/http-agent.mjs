@@ -86,6 +86,18 @@ export class NoAnswer extends Error {
 }
 const refuse = (m) => { throw new Refusal(m); };
 
+/** One line for the container's log per message the agent answered: how
+ *  long its own server took, and where that time went when the server says
+ *  (harness-serve.mjs answers `timing`). Numbers and short plain words only,
+ *  so nothing the person or the agent wrote can reach the log this way. */
+export function timingLine(ms, timing, write = (s) => process.stderr.write(s)) {
+  const parts = Object.entries(timing && typeof timing === "object" && !Array.isArray(timing) ? timing : {})
+    .filter(([k, v]) => /^[a-z_]{1,40}$/.test(k) && (Number.isFinite(v) || (typeof v === "string" && /^[a-z' ]{1,40}$/.test(v))))
+    .slice(0, 16)
+    .map(([k, v]) => `${k} ${v}`);
+  write(`${JSON.stringify({ severity: "INFO", message: `[http-agent] the agent's own server answered in ${Math.round(ms)} ms${parts.length ? ` (${parts.join(", ")})` : ""}`, component: "http-agent" })}\n`);
+}
+
 /** One failure line for the container's log, at ERROR severity, as
  *  one-message.mjs writes them. */
 export function errorLine(message, kind = "failed", write = (s) => process.stderr.write(s)) {
@@ -725,6 +737,7 @@ export async function answerOne(env = process.env, { pollMs = POLL_MS, startWait
     if (missing.length) notes.push(`These files did not reach the agent: ${missing.map((m) => `${m.name} (${m.why})`).join("; ")}.`);
 
     // The ask, waiting as long as the job may.
+    const asked = now();
     let r;
     try {
       r = await call({
@@ -747,6 +760,7 @@ export async function answerOne(env = process.env, { pollMs = POLL_MS, startWait
     httpStatus = r.status;
     if (!ok(r)) throw new NoAnswer(`The agent's own server refused the request (HTTP ${r.status}): ${redact(r.body.toString("utf8"), secrets).slice(0, 300)}`);
     const first = jsonOf(r.body);
+    timingLine(now() - asked, first?.timing);
     if (!first || typeof first !== "object") throw new NoAnswer("The agent's own server answered with something that is not JSON, so there is no reply to read.");
     reply = typeof first[answers.reply] === "string" ? first[answers.reply].trim() : "";
     // The turn ended with a question: the sender is asked, and nothing else

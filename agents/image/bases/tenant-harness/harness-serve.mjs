@@ -12,8 +12,9 @@
 //
 //   GET  /health            200 when it can take a message
 //   POST /message {text, conversation?, session?}
-//                           one turn; answers {reply, files}, and
-//                           needs_input: true when the turn ended with a question
+//                           one turn; answers {reply, files, timing}, and
+//                           needs_input: true when the turn ended with a question;
+//                           timing is where the turn's time went, in numbers only
 //
 // A LIVE HARNESS, ONE SESSION PER CONVERSATION (since 2026-12-14). This server
 // starts the harness once, when it starts (the agent woke), and keeps it for
@@ -30,6 +31,15 @@
 // started, each message runs the harness once instead, as before
 // (AGENT_HARNESS_BIN: opencode's wrapper or the SDK's runner, with the framed
 // prompt as its one argument).
+//
+// THE LIVE HARNESS WAITS FOR THE NETWORK, NOT FOR THE FIRST MESSAGE (since
+// 2026-12-15). Starting it makes the first conversation's session ahead, and
+// that connects the package's MCP servers. A container that sends through
+// the tenant network may reach nothing for its first seconds, and an MCP
+// server opencode cannot reach when it connects stays missing for the whole
+// wake. The tenant host says when the network is up (NETWORK_FILE); the live
+// harness's own process starts at once, and what reaches out waits for that
+// word (networkUp). Without the tenant host's word nothing waits.
 //
 // Each message has a job folder of its own. What the work files there is the
 // delivery; otherwise its final words are: the text after its last tool call,
@@ -445,13 +455,38 @@ function writeInstructions(env, p) {
 
 const say = (severity, message) => process.stdout.write(`${JSON.stringify({ severity, message: `[harness-serve] ${message}` })}\n`);
 
+/** Where the tenant host says whether this container reaches the network yet:
+ *  {"waiting": true} as it starts, {"waiting": false, "reached": <bool>, ...}
+ *  once the mesh took a connection or it stopped trying (tenant-host.mjs
+ *  NETWORK_FILE, the same path). */
+export const NETWORK_FILE = "/tmp/agentmesh-network.json";
+const NETWORK_WAIT_MS = 20_000;
+
+/**
+ * Once this container reaches the network: at once when no tenant host left
+ * word (NETWORK_FILE missing or unreadable), when it says it is no longer
+ * waiting, or after `waitMs` whatever it says. Resolves how long it waited
+ * and what it found (up: true reached, false not reached or given up on,
+ * null with no word); never rejects, so a harness waiting on it goes on.
+ */
+export async function networkUp({ file = NETWORK_FILE, waitMs = NETWORK_WAIT_MS, everyMs = 100, read = (f) => readFileSync(f, "utf8") } = {}) {
+  const began = Date.now();
+  for (;;) {
+    let said;
+    try { said = JSON.parse(read(file)); } catch { return { up: null, waitedMs: Date.now() - began }; }
+    if (said?.waiting !== true) return { up: said?.reached === true, waitedMs: Date.now() - began };
+    if (Date.now() - began >= waitMs) return { up: false, waitedMs: Date.now() - began };
+    await new Promise((r) => setTimeout(r, everyMs));
+  }
+}
+
 /**
  * The live harness and its sessions, made once per process and kept for as
  * long as it runs. `start` is the module's startLive. Each conversation, by
  * its key, has at most one session; `seen` is how many turns of the
  * conversation the session has followed.
  */
-export function makeLive({ env, start, max = Number(env.HARNESS_LIVE_SESSIONS) || 4, log = (m) => say("INFO", m) }) {
+export function makeLive({ env, start, max = Number(env.HARNESS_LIVE_SESSIONS) || 4, log = (m) => say("INFO", m), network = null }) {
   const p = places(env);
   for (const d of [p.jobs, p.home, p.data]) mkdirSync(d, { recursive: true });
   const instructions = writeInstructions(env, p);
@@ -459,10 +494,16 @@ export function makeLive({ env, start, max = Number(env.HARNESS_LIVE_SESSIONS) |
   // one job folder, since the harness outlives every message.
   const liveEnv = { ...harnessEnv(env, p, instructions), MESH_JOB_DIR: p.jobs };
   const began = Date.now();
-  const ready = Promise.resolve().then(() => start(liveEnv, { log }));
+  const stats = { starts: 1, sessions: 0, harness: null, startedMs: null, failed: null, networkMs: null, warm: null };
+  // What reaches out waits for the network (networkUp); the harness's own process does not.
+  const net = (network ?? networkUp()).then((n) => {
+    stats.networkMs = n.waitedMs;
+    if (n.up === false) log(`the network was not reached after ${n.waitedMs} ms of waiting; the live harness goes on`);
+    return n;
+  });
+  const ready = Promise.resolve().then(() => start(liveEnv, { log, network: net }));
   const conversations = new Map();
-  const stats = { starts: 1, sessions: 0, harness: null, startedMs: null, failed: null };
-  ready.then((h) => { stats.harness = h.harness; stats.startedMs = Date.now() - began; log(`the live harness (${h.harness}) started in ${stats.startedMs} ms`); },
+  ready.then((h) => { stats.harness = h.harness; stats.startedMs = Date.now() - began; stats.warm = h.warm ?? null; log(`the live harness (${h.harness}) started in ${stats.startedMs} ms`); },
     (e) => { stats.failed = String(e?.message ?? e); log(`the live harness could not be started, so each message runs the harness once: ${stats.failed}`); });
   const evict = () => {
     const idle = [...conversations.entries()].filter(([, c]) => !c.busy).sort((a, b) => a[1].used - b[1].used);
@@ -489,10 +530,13 @@ export function makeLive({ env, start, max = Number(env.HARNESS_LIVE_SESSIONS) |
       const c = key ? conversations.get(key) : null;
       const continued = !!c && turns > 0 && c.seen === turns;
       let session = continued ? c.session : null;
+      let openMs = 0;
       if (!continued) {
         if (c) { conversations.delete(key); void c.session.close().catch(() => {}); }
         evict();
+        const opening = Date.now();
         session = await h.open({ title: "conversation" });
+        openMs = Date.now() - opening;
         stats.sessions += 1;
       }
       const entry = key ? { session, seen: turns, used: Date.now(), busy: null } : null;
@@ -504,7 +548,7 @@ export function makeLive({ env, start, max = Number(env.HARNESS_LIVE_SESSIONS) |
       if (!entry) void session.close().catch(() => {});
       else if (r.ok) { entry.seen = turns + 2; entry.used = Date.now(); }
       else { conversations.delete(key); void session.close().catch(() => {}); }
-      return { ...r, continued };
+      return { ...r, continued, openMs };
     },
     live: () => conversations.size,
     /** Close every session and stop the harness. */
@@ -588,8 +632,10 @@ export async function answerOne(text, env = process.env, { run = runHarness, now
     r = { ...once, timing: String(once.stderr ?? "").split(/\r?\n/).filter((l) => l.startsWith("timing: ")).map((l) => l.slice(8)).join("; ") };
     how = ", run once";
   }
-  // Where a turn's time went, one line per turn in the container's log.
+  // Where a turn's time went, one line per turn in the server's log, and in
+  // numbers only in the answer, for the host's log (http-agent.mjs).
   say("INFO", `a turn took ${now() - began} ms in the harness (exit ${r.code})${how}${isChat ? ", as a chat" : ""}${r.timing ? `; ${r.timing}` : ""}`);
+  const timing = turnTiming(now() - began, t, h);
   const answerPath = join(jobDir, ANSWER_FILE);
   const filed = existsSync(answerPath) ? readFileSync(answerPath, "utf8").trim() : "";
   const printed = String(r.stdout ?? "").trim();
@@ -597,14 +643,28 @@ export async function answerOne(text, env = process.env, { run = runHarness, now
   // filed as an answer so far goes in front of the question, whole.
   const question = questionOf(jobDir, FS);
   if (question) {
-    return { status: 200, body: { reply: [filed, question].filter(Boolean).join("\n\n"), needs_input: true, files: filesIn(jobDir) } };
+    return { status: 200, body: { reply: [filed, question].filter(Boolean).join("\n\n"), needs_input: true, files: filesIn(jobDir), timing } };
   }
   const reply = (filed || printed).slice(0, MAX_REPLY);
   if (r.code !== 0 && !filed) {
     say("ERROR", `the harness ended without an answer (exit ${r.code}): ${String(r.stderr).slice(-2000)}`);
     return { status: 502, body: { error: reply || `The harness stopped without an answer (exit ${r.code}).` } };
   }
-  return { status: 200, body: { reply: reply || "The work finished and wrote no answer.", files: filesIn(jobDir) } };
+  return { status: 200, body: { reply: reply || "The work finished and wrote no answer.", files: filesIn(jobDir), timing } };
+}
+
+/** Where one turn's time went, in numbers only: the whole turn, how long it
+ *  waited for its session (none: the session made ahead was ready) and for
+ *  the model's first step, which session it went into, and, for the live
+ *  harness, how long the harness took to start and to warm. */
+export function turnTiming(ms, t, live) {
+  const n = (v) => (Number.isFinite(v) ? Math.round(v) : null);
+  if (!t) return { turn_ms: n(ms), session: "run once" };
+  return {
+    turn_ms: n(ms), open_ms: n(t.openMs), first_step_ms: n(t.firstStepMs), steps: n(t.steps),
+    session: t.continued ? "its conversation's" : "new",
+    live_started_ms: n(live?.stats?.startedMs), network_wait_ms: n(live?.stats?.networkMs), warm_ms: n(live?.stats?.warm?.ms),
+  };
 }
 
 export function serve(env = process.env) {
@@ -614,7 +674,7 @@ export function serve(env = process.env) {
   const live = liveHarness(env);
   const server = createServer((req, res) => {
     const send = (status, body) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
-    if (req.method === "GET" && req.url === "/health") return send(200, { ok: true, busy, ...(live ? { live: { harness: live.stats.harness, started_ms: live.stats.startedMs, failed: live.stats.failed, sessions: live.live() } } : {}) });
+    if (req.method === "GET" && req.url === "/health") return send(200, { ok: true, busy, ...(live ? { live: { harness: live.stats.harness, started_ms: live.stats.startedMs, network_wait_ms: live.stats.networkMs, warm: live.stats.warm, failed: live.stats.failed, sessions: live.live() } } : {}) });
     if (req.method !== "POST" || req.url !== "/message") return send(404, { error: "GET /health or POST /message" });
     let raw = "";
     req.on("data", (d) => { raw += d; if (raw.length > MAX_BODY) req.destroy(); });
