@@ -151,3 +151,9 @@ test("answers are read fenced, with words around them, or not at all", () => {
   assert.deepEqual(checkDecision({ do: "run", skill: "Make a picture", inputs: { "The Description": "a dog", extra: "x" } }, SKILLS), { ok: true, decision: { do: "run", skill: "make-a-picture", inputs: { "the description": "a dog" }, request: "a dog", said: "" } });
   assert.equal(existsSync(join(tmpdir(), "nothing-written-here")), false);
 });
+
+test("the module carries no hidden character, as the packer refuses one in a package", () => {
+  const source = readFileSync(new URL("./shared/turn-step.mjs", import.meta.url), "utf8");
+  const hidden = [...source].map((c, i) => [c.codePointAt(0), i]).filter(([n]) => n === 0xfeff || (n >= 0x200b && n <= 0x200f) || (n >= 0x202a && n <= 0x202e) || (n >= 0x2060 && n <= 0x2064));
+  assert.deepEqual(hidden, [], "write a byte order mark or a zero-width character as an escape");
+});
