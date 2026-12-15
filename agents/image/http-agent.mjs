@@ -710,9 +710,15 @@ export async function answerOne(env = process.env, { pollMs = POLL_MS, startWait
     if (took.error) throw new NoAnswer(took.error);
     // The words, and the files the message carries.
     let text = String(entry?.text ?? "").trim();
-    const { got, missing } = messageFiles(entry);
+    let { got, missing } = messageFiles(entry);
+    // An agent that takes no files is asked with the words alone, and the
+    // reply says in one line which files it did not read. Only a message of
+    // files and no words is left with nothing to ask.
     if (got.length && !answers.attach) {
-      throw new NoAnswer(`This agent takes no files, so nothing was sent to it: ${got.map((f) => f.name).join(", ")} ${got.length === 1 ? "was" : "were"} attached. Send the request again without ${got.length === 1 ? "it" : "them"}, or say in words what ${got.length === 1 ? "it holds" : "they hold"}.`);
+      const names = got.map((f) => f.name).join(", ");
+      if (!text) throw new NoAnswer(`This agent takes no files and the message has no words, so there was nothing to ask it: ${names} ${got.length === 1 ? "was" : "were"} not read. Say in words what you want.`);
+      notes.push(`This agent takes no files, so it did not read ${names}.`);
+      got = [];
     }
     if (!text && !got.length) throw new NoAnswer("The message has no words and no files, so there was nothing to ask the agent.");
 

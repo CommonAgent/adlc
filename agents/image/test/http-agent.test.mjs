@@ -178,16 +178,30 @@ test("a message's files go to the agent under the named field and are said in th
   assert.match(r.reply, /did not reach the agent: lost\.png \(too large\)/);
 });
 
-test("files are refused plainly when the agent takes none, and nothing is asked", async () => {
+test("an agent that takes no files is asked with the words, and the reply says the file was not read", async () => {
   const j = await job({ answers: { attach: undefined } });
   const f = join(j.root, "photo.png");
   writeFileSync(f, "png");
-  writeFileSync(j.env.MESH_MESSAGE_FILE, JSON.stringify({ id: "m4", text: "look", files: [{ path: f, name: "photo.png", media_type: "image/png" }] }));
+  writeFileSync(j.env.MESH_MESSAGE_FILE, JSON.stringify({ id: "m4", text: "make the sign text red", files: [{ path: f, name: "photo.png", media_type: "image/png" }] }));
+  const r = await answerOne(j.env, { pollMs: 50 });
+  j.remember();
+  assert.equal(r.status, "answered");
+  assert.ok(!j.events().some((e) => e.event === "attach"));
+  assert.equal(j.events().find((e) => e.event === "ask").text, "make the sign text red");
+  assert.match(r.reply, /\n\nThis agent takes no files, so it did not read photo\.png\.$/);
+  assert.doesNotMatch(r.reply, /nothing was sent|Send the request again/);
+});
+
+test("files and no words, to an agent that takes no files, are answered plainly and nothing is asked", async () => {
+  const j = await job({ answers: { attach: undefined } });
+  const f = join(j.root, "photo.png");
+  writeFileSync(f, "png");
+  writeFileSync(j.env.MESH_MESSAGE_FILE, JSON.stringify({ id: "m5", text: "", files: [{ path: f, name: "photo.png", media_type: "image/png" }] }));
   const r = await answerOne(j.env, { pollMs: 50 });
   j.remember();
   assert.equal(r.status, "no answer");
   assert.equal(exitCodeOf(r.status), 3);
-  assert.match(r.reply, /This agent takes no files, so nothing was sent to it: photo\.png was attached/);
+  assert.match(r.reply, /This agent takes no files and the message has no words, so there was nothing to ask it: photo\.png was not read\. Say in words what you want\./);
   assert.ok(!j.events().some((e) => e.event === "ask"));
   assert.equal(JSON.parse(read(join(j.jobDir, "outcome.json"))).status, "no answer");
 });
