@@ -44,6 +44,7 @@
 //   node deploymgr-service.mjs keep-on <name> [reason words]
 //   node deploymgr-service.mjs tell-wake <name>
 //   node deploymgr-service.mjs status
+//   node deploymgr-service.mjs layers   (the adapter layer each harness's tries are built on: tenantLayers)
 //
 // The argfile is written by the deploy executor from an approved container
 // deploy request, under the deployment manager's own tmp.
@@ -1465,6 +1466,36 @@ export function buildInputsSha(ins, deps) {
   }
 }
 
+/** The adapter layer this host builds each harness's tries on, as one sha256
+ *  per harness in its catalogue: readLayer as a try under that harness reads
+ *  it (the tenant image's files, the adapter image or tarball, the harness
+ *  image), without an install's answers. The deploy executor reports it with
+ *  the host (deploy-executor.py host_report, tenant_layers), and the platform
+ *  stamps a person's agent with it, so a new adapter image or a changed file
+ *  of the layer makes every agent built on the old one out of date once, as a
+ *  new harness image does, and the update buildInputsSha lets through
+ *  reaches them. Empty when this host places no tries; a harness whose layer
+ *  cannot be read here is left out. */
+export function tenantLayers(deps) {
+  let placed;
+  try { placed = tryPlacement((deps.settings ?? SETTINGS).tenant); } catch { return {}; }
+  if (!placed) return {};
+  const dir = deps.settings?.tenantImageDir ?? SETTINGS.tenantImageDir;
+  let names;
+  try {
+    names = (JSON.parse(deps.readFile(join(dir, "bases", "tenant-harnesses.json")))?.harnesses ?? []).map((h) => h?.name).filter((n) => typeof n === "string" && n);
+  } catch {
+    return {};
+  }
+  const layers = {};
+  for (const name of names) {
+    try {
+      layers[name] = createHash("sha256").update(canonical(readLayer({ harness: { name }, ...placed }, deps))).digest("hex");
+    } catch { /* its builds refuse in their own words */ }
+  }
+  return layers;
+}
+
 /** Build the image in Cloud Build and follow it to the end. */
 export async function buildInCloud(ins, deps) {
   const res = resourcesFor(ins);
@@ -2802,7 +2833,8 @@ async function main(argv) {
     return out({ ok: told.ok, act: "tell-wake", name: arg, wake_url: row.wake_url, ...(told.ok ? { requests: told.requests } : { error: told.why }) });
   }
   if (cmd === "status") return status(deps);
-  return out({ ok: false, step: "usage", error: "install <argfile> | install-package <argfile> | restart <name> [reason] | sleep <name> [--idle seconds] [--ready line] | keep-on <name> [reason] | retire <name> [reason] | retire-key <agent key> [reason] | status" });
+  if (cmd === "layers") return out({ ok: true, act: "layers", layers: tenantLayers(deps) });
+  return out({ ok: false, step: "usage", error: "install <argfile> | install-package <argfile> | restart <name> [reason] | sleep <name> [--idle seconds] [--ready line] | keep-on <name> [reason] | retire <name> [reason] | retire-key <agent key> [reason] | status | layers" });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

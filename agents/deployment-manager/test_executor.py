@@ -517,3 +517,32 @@ class HarnessActs(unittest.TestCase):
                 mock.patch.object(ex, "OUTCOMES", os.path.join(self.dir, "o.json")), mock.patch("builtins.print"):
             ex.one_round({"last_report": None, "reported_at": 0.0})
         self.assertTrue(any("harness" in p.split("accepts=")[-1].split(",") for p in asked if "accepts=" in p))
+
+
+class HostReportLayers(unittest.TestCase):
+    """The host report carries the adapter layer each harness's tries are
+    built on (deploymgr layers), so the platform can stamp a person's agent
+    with it and roll an adapter change once without a new harness tag."""
+
+    def _run(self, layers_out):
+        def run(argv, **_kw):
+            out = ""
+            if argv[-1] == "layers":
+                out = layers_out
+            elif argv[-1] == "survey":
+                out = json.dumps({"nodes": []})
+            elif argv[-1] == "--version":
+                out = "v22.0.0"
+            return mock.Mock(stdout=out, returncode=0)
+        with mock.patch.object(ex.subprocess, "run", run), mock.patch.object(ex.os, "listdir", return_value=[]):
+            return ex.host_report()
+
+    def test_the_layers_go_in_the_report(self):
+        r = self._run(json.dumps({"ok": True, "act": "layers", "layers": {"opencode": "a" * 64, "claude-agent-sdk": "b" * 64}}))
+        self.assertEqual(r["tenant_layers"], {"opencode": "a" * 64, "claude-agent-sdk": "b" * 64})
+
+    def test_no_layers_or_words_leave_it_out_and_the_report_goes_on(self):
+        for said in ("", "not json", json.dumps({"ok": True, "act": "layers", "layers": {}}), json.dumps({"ok": False, "error": "x"})):
+            r = self._run(said)
+            self.assertNotIn("tenant_layers", r)
+            self.assertIn("host", r)

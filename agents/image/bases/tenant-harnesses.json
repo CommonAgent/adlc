@@ -5,7 +5,7 @@
     {
       "name": "opencode",
       "version": "1.18.30",
-      "image": "{try.registry}/harness-opencode:1.18.30-10",
+      "image": "{try.registry}/harness-opencode:1.18.30-11",
       "bin": "/opt/harness/bin/harness",
       "reads": "Agent Plugins 1.0.0",
       "default": true,

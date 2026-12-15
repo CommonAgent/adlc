@@ -43,6 +43,15 @@ COPY tenant-harness/opencode-live.mjs /opt/harness/bin/opencode-live.mjs
 COPY tenant-harness/test /opt/harness/check
 RUN chmod 0755 /opt/harness/bin/harness && mkdir -p /opt/agent/plugin
 
+# opencode's model catalogue, empty, read in place of the one it carries
+# (OPENCODE_MODELS_PATH below). The model is the host's gateway, named in the
+# configuration itself (opencode-config.mjs gatewayProvider), which the
+# catalogue never described. But a fresh opencode built the whole carried
+# catalogue, every provider and model it knows, before it answered: on a
+# one-CPU container that was about 4 s of a cold first turn (2026-12-15:
+# first turn 5.8 s on a fresh server, 1.2 s with this file).
+RUN echo '{}' > /opt/harness/models.json && chmod 0644 /opt/harness/models.json
+
 # The model door is a gateway provider to opencode (opencode-config.mjs
 # gatewayProvider), its address the adapter's ANTHROPIC_BASE_URL (harness-serve
 # names it MODEL_ENDPOINT). The model's name is the one the door is asked for;
@@ -50,7 +59,8 @@ RUN chmod 0755 /opt/harness/bin/harness && mkdir -p /opt/agent/plugin
 # opencode compact before the door's cap. The OPENCODE_DISABLE_ flags keep it
 # off the network: no update checks, no default plugins fetched from npm, no
 # model catalogue, no language servers downloaded.
-ENV AGENT_HARNESS=opencode \
+ENV OPENCODE_MODELS_PATH=/opt/harness/models.json \
+    AGENT_HARNESS=opencode \
     AGENT_HARNESS_BIN=/opt/harness/bin/harness \
     AGENT_PACKAGE=/opt/agent/plugin \
     AGENT_MODEL=model-gateway/house-stack \
