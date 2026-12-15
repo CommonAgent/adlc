@@ -36,6 +36,16 @@ Write these in any order. The check judges them together.
 
 **The code.** Write the scripts under `scripts/` until the whole suite passes, every script is needed by some test, and the packer accepts the folder.
 
+**When people talk to the agent.** An agent a person can start (its offering's `started_by` holds `person`, or says nothing) is also offered in work rooms, where every message is a new job: the person asks for something, gets it, then says "make it shorter", "only from the last week", "what's the third one about?" or "thanks". Each of those turns comes with the turn context: the room's conversation as `room-conversation.md` among the files, and the agent's own earlier exchanges there as `conversation.json` in the job folder (`MESH_JOB_DIR`), each delivered file with its path. Copy `.adlc/follow-up.mjs` into `scripts/` as it stands, never changed, and import it from the script that reads the request:
+
+```js
+import { classify, chatReply, readTurnContext, wordsFor } from "./follow-up.mjs";
+const ctx = readTurnContext({ jobDir, files, me: "<the agent's name>", words: WORDS });
+const said = classify(text, { last: ctx.last, words: WORDS, process: ctx.process });
+```
+
+`said.kind` is one of five: `change` (redo the last output from `ctx.last.request` with `ctx.last.changes` and this message as the change), `new` (a request of its own, worked as before), `about` (answer from the last output, with no new work; `said.item` is the one of a list it names), `chat` and `status` (one line, `chatReply`, with no model and no system). A process step (`ctx.process`) and a first message are always worked as before. `wordsFor` takes the agent's own words: what it makes (`nouns`), the verbs that ask for a new one, its change words (`cues`), and whether a question is a request (`questionsAreRequests`, for a searcher). The rules are fixed, not a model call. Test each kind with a `conversation.json` in the test's job folder. The Code gate runs the agent as the turn after a first request and its answer, and an agent whose work never sees the earlier request does not pass.
+
 The check's gates, in the build:
 
 | Gate | It passes when |
@@ -43,7 +53,7 @@ The check's gates, in the build:
 | Architecture | The record is the one the generator writes from `architecture.json` and the person's answers, every answer carries words the person said, it is complete, and it names the same systems as the spec. |
 | The agent's files | Every file is what the generators write from the spec, the record and `prose.json`, and the Common Agent packer accepts them. |
 | Test | Every scenario has a test, every test belongs to the spec, the suite fails against empty scripts, and no test fails on a mistake of its own. |
-| Code | The suite passes, every script is needed by some test, the scripts read only what the agent's files declare, and the packer accepts the folder with its scripts and the package it makes carries every script each skill runs. |
+| Code | The suite passes, every script is needed by some test, the scripts read only what the agent's files declare, and the packer accepts the folder with its scripts and the package it makes carries every script each skill runs, and an agent people start takes a follow-up. |
 
 The code is judged only once the tests pass their gate, and from then on the tests are fixed. If a test then turns out to be wrong, say which test and which requirement, and ask the person to send the build back (`node .adlc/approve.mjs --send-back build`, which is theirs to run). If the spec turns out to be wrong, ask them to send it back to the spec (`--send-back spec`). When the build has been sent back, the check holds it until something in it has changed, so make the change the person asked for; it never passes the build or fixes the tests again on the files as they were.
 

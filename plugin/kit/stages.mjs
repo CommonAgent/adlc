@@ -38,6 +38,7 @@ import { bracketIdsOf, scenariosOf, specFindings } from "./test-writer/scripts/s
 import { testNamesIn } from "./test-writer/scripts/suite-rules.mjs";
 import { loadSpec } from "./test-writer/scripts/agent-folder.mjs";
 import { PACKER, pack } from "./packer.mjs";
+import { followUpProblems } from "./follow-ups.mjs";
 import { answersOf } from "./answers.mjs";
 
 const trim = (s) => String(s ?? "").trim();
@@ -360,13 +361,18 @@ export function testProblems(dir, _lock, { spawn } = {}) {
 
 // ---------- Code ----------
 
+/** What the Code gate says about an agent that ignores a follow-up: what to do in a build folder. */
+export const FOLLOW_UP_FIX = "A work room sends this agent every message as a new job, with the turn context (its own earlier exchanges in the room). Copy .adlc/follow-up.mjs into scripts/ as it stands and import it: readTurnContext gives the last output and the request behind it, classify says whether the message changes it, asks something new, asks about it, or is thanks or a status question, and the work gets the original request with the change. The skill's section \"When people talk to the agent\" says how";
+
 /** The Code gate: nothing fixed changed (checked before any gate),
  *  the whole suite passes over the real scripts, each script the agent's
- *  files name, blanked in turn, is noticed by the suite, and the packer
- *  accepts the folder with its scripts. The code writer's own check is not
- *  imported here: it runs as a command when the command run is named
- *  check.mjs, as this one is. */
-export function codeProblems(dir, _lock, { env = process.env, packer = pack, spawn } = {}) {
+ *  files name, blanked in turn, is noticed by the suite, the packer accepts
+ *  the folder with its scripts, and an agent people start takes a follow-up
+ *  (follow-ups.mjs: its offering run as the next turn after a first request
+ *  and its answer, every call out answered here). The code writer's own
+ *  check is not imported here: it runs as a command when the command run is
+ *  named check.mjs, as this one is. */
+export function codeProblems(dir, _lock, { env = process.env, packer = pack, spawn, followUps = (d) => followUpProblems([d]) } = {}) {
   const out = [];
   const scripts = codeScriptsOf(specOfFolder(dir));
   for (const s of scripts) if (!existsSync(join(dir, s)) || !trim(readFileSync(join(dir, s), "utf8"))) out.push(`${s} is not written; the agent's files name it, and the code is yours to write`);
@@ -386,6 +392,8 @@ export function codeProblems(dir, _lock, { env = process.env, packer = pack, spa
   if (out.length) return out;
   const packed = packer(dir, { env });
   if (!packed.ok) out.push(`the packer (${PACKER.package} ${PACKER.version}, Common Agent ${PACKER.common_agent}) refuses the folder with its scripts: ${packed.refused}`);
+  if (out.length) return out;
+  for (const p of followUps(dir)) out.push(`${p}. ${FOLLOW_UP_FIX}`);
   return out;
 }
 
