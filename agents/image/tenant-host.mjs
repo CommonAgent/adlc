@@ -118,6 +118,15 @@ export const DEFAULT_MAX_SECONDS = 3300;
 const BEAT_MS = 15_000;
 /** How often a waking adapter's session interface is asked whether it answers. */
 const ADAPTER_POLL_MS = 100;
+/**
+ * How soon the supervisor asks the agent's inbox again after it did not
+ * answer: from a quarter second, never more than half a second apart. Its
+ * first ask comes before the adapter has taken the agent on (400 until then,
+ * a second or two), and the fleet's own backoff (1 s, doubling) left a first
+ * message that came in meanwhile waiting up to 3.4 s more (dev, 2026-12-15).
+ * The interface is local, and an adapter that stops ends the wake.
+ */
+export const SESSION_RETRY = { failFloorMs: 250, failCeilingMs: 500 };
 
 // ── the network, as the container starts ──────────────────────────────────
 // WHY. A Cloud Run container that sends through the tenant network (Direct
@@ -1201,6 +1210,7 @@ async function main() {
       // The job summaries go back in the wake's answer, not over the network.
       fileJobs: async (body) => { jobs.push(...(body?.jobs ?? [])); return { ok: true }; },
       jobsReportMs: 3_600_000,
+      ...SESSION_RETRY,
     }).start();
     const readyMs = Date.now() - t0;
     state = "serving";

@@ -14,7 +14,7 @@ import {
   modelDoor, readBundle, readTenantFile, relayRequestOf, rosterRow, workEnv,
   activityOf, busyOf, runSession, sessionEnd, wakeCaller, wakeServer, wakeWindows,
   ADAPTER_BIN, ADAPTER_MODULES, adapterPlaces, credentialText, draftPathOf, relayUpdates, resolveWorkUser, settleImage, usersToAdd, workUserOf,
-  hostPortOf, reachable, watchNetwork, writeNetworkFile,
+  hostPortOf, reachable, watchNetwork, writeNetworkFile, SESSION_RETRY,
 } from "../tenant-host.mjs";
 import { EventEmitter } from "node:events";
 import { createServer as netServer, connect as netConnectReal } from "node:net";
@@ -603,6 +603,13 @@ test("as the agent wakes, an outside agent's own server is started with --warm, 
 function unanswered(log) {
   return () => { const s = new EventEmitter(); s.destroy = () => { log.dropped += 1; }; log.asked += 1; return s; };
 }
+
+test("the supervisor asks a waking agent's inbox again within half a second, not after the fleet's doubling seconds", () => {
+  // The supervisor's backoff (fleet-manager supervisor.mjs backoffMs): floor doubled per failure, to the ceiling.
+  const waits = [1, 2, 3, 4, 5, 6].map((n) => Math.min(SESSION_RETRY.failFloorMs * 2 ** (n - 1), SESSION_RETRY.failCeilingMs));
+  assert.equal(waits[0], 250);
+  assert.ok(waits.every((w) => w <= 500), `never more than half a second apart (${waits.join(", ")})`);
+});
 
 test("the mesh's address gives the host and port the adapter connects to", () => {
   assert.deepEqual(hostPortOf("ws://mesh.dev.agentmesh.ai:4443"), { host: "mesh.dev.agentmesh.ai", port: 4443 });
