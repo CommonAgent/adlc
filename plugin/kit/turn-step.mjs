@@ -17,8 +17,12 @@
 //     room has carried it; outside a room, conversation.json, a continuing
 //     turn's earlier exchanges (AgentMesh docs/harness-contract.md, rule 2);
 //   - the agent's own earlier outputs and the requests behind them, where the
-//     agent keeps them (`earlier`, its own lines), and for an agent whose model
-//     reads pictures, its last picture (`see`);
+//     agent keeps them (`earlier`: its own lines, or outputs with an id and,
+//     for an agent whose model reads pictures, the picture itself, the newest
+//     SEE_MAX of them shown), and a picture the person just sent (`see`);
+//   - which earlier output a message is about ("her sweater" may mean an
+//     older picture than the newest): the model names it as `about`, and asks
+//     when it cannot tell;
 //   - the new message.
 //
 // WHAT IT ANSWERS: one JSON object, format agentmesh-turn-v1, one of three:
@@ -60,7 +64,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
-export const TURN_STEP_VERSION = "1.0.2";
+export const TURN_STEP_VERSION = "1.1.0";
 export const TURN_FORMAT = "agentmesh-turn-v1";
 export const DOES = ["run", "answer", "ask"];
 export const ROOM_CONVERSATION = "room-conversation.md";
@@ -74,6 +78,8 @@ export const CONVERSATION_BUDGET = 24_000;
 export const ANSWER_TOKENS = 800;
 /** How many times the model is asked before the person is asked to send it again. */
 export const TRIES = 2;
+/** The most earlier pictures shown to the model at once: the newest ones. */
+export const SEE_MAX = 4;
 
 // ── the files a turn comes with ────────────────────────────────────────────
 
@@ -193,15 +199,31 @@ export function turnsAsWords(turns) {
 }
 
 /** The prompt for one turn: a string, or text and pictures as parts when the agent hands its model a picture to see. */
+/** The earlier outputs as the model is shown them: each a line, those with an
+ *  id named by it, and the pictures of the newest SEE_MAX of them. Pure. */
+export function earlierShown(earlier = []) {
+  const items = (earlier ?? []).map((e) => (e && typeof e === "object" ? { id: said(e.id), line: said(e.line), image: e.image ?? null } : { id: "", line: said(e), image: null })).filter((e) => e.line);
+  const pictured = items.filter((e) => e.id && e.image).slice(-SEE_MAX);
+  return {
+    lines: items.map((e) => `- ${e.id ? `[${e.id}] ` : ""}${e.line}`),
+    ids: items.filter((e) => e.id).map((e) => e.id),
+    pictures: pictured.map((e) => ({ id: e.id, media_type: e.image.media_type, bytes: e.image.bytes, data: e.image.data })),
+  };
+}
+
+const partOf = (p) => ({ type: "image", media_type: p.media_type, data: Buffer.isBuffer(p.bytes) ? p.bytes.toString("base64") : String(p.data ?? "") });
+
 export function promptFor({ turn, me = {}, skills = [], earlier = [], see = [], allowAsk = true }) {
+  const shown = earlierShown(earlier);
+  const about = shown.ids.length ? `,"about":"<the id of the earlier output it is about, if it is about one>"` : "";
   const skillLines = skills.map((s) => {
     const ins = s.inputs.map((i) => `${i.name} (${i.kind}${i.required ? ", required" : ""})`).join("; ");
     return `- ${s.id} ("${s.name}")${s.note ? `: ${s.note}` : ""}${ins ? `\n  inputs: ${ins}` : ""}`;
   }).join("\n");
   const conversation = turn.room ? newestPart(turn.room) : newestPart(turnsAsWords(turn.turns));
   const shapes = [
-    `{"format":"${TURN_FORMAT}","do":"run","skill":"<skill id>","inputs":{"<text input name>":"<value>"},"request":"<the whole request to work from>","said":"<one short line telling the person how you took the message>"}`,
-    `{"format":"${TURN_FORMAT}","do":"answer","text":"<your answer, in words>"}`,
+    `{"format":"${TURN_FORMAT}","do":"run","skill":"<skill id>","inputs":{"<text input name>":"<value>"},"request":"<the whole request to work from>"${about},"said":"<one short line telling the person how you took the message>"}`,
+    `{"format":"${TURN_FORMAT}","do":"answer","text":"<your answer, in words>"${about}}`,
     ...(allowAsk ? [`{"format":"${TURN_FORMAT}","do":"ask","question":"<one short question>"}`] : []),
   ];
   const text = [
@@ -215,21 +237,22 @@ export function promptFor({ turn, me = {}, skills = [], earlier = [], see = [], 
     "- run: the message asks for work one of your skills does. When it changes earlier work (\"make it shorter\", \"they should be standing\", \"only from the last week\"), fill the inputs and the request with everything asked for that work so far, the change merged in, written out whole: never the change alone. When it asks for something new, work from the new message, keeping from earlier only what it asks to keep (\"another one of a dog\" keeps the kind of thing made, not its subject).",
     "- answer: the message asks about the conversation or your last output, thanks you, or asks how things stand. Answer in words from what is here; never make something up that is not here.",
     ...(allowAsk ? ["- ask: you cannot tell what the message wants: which work it means, or what to change. Ask one short question, and do no work."] : ["- You may not ask a question here: run or answer."]),
-    "- Fill only text inputs, each under its name exactly as listed, and every required one. Files a skill works on (a picture, a recording, a document) are found by the agent: the last one made, or the one the person sent.",
+    ...(shown.ids.length ? ["- about: when the message is about one of your earlier outputs (\"her sweater\", \"the first one\", \"that list\"), work out which from the conversation and give its id. A word like \"her\" or \"it\" means the output it fits, which need not be the newest. When it could mean more than one and nothing here settles it, ask which."] : []),
+    `- Fill only text inputs, each under its name exactly as listed, and every required one. Files a skill works on (a picture, a recording, a document) are found by the agent: ${shown.ids.length ? "the earlier output you name as about, else " : ""}the last one made, or the one the person sent.`,
     "",
     "Your skills:",
     skillLines || "(none listed)",
     "",
     turn.room ? "The conversation in the work room so far, oldest first (you are the one named above):" : "The conversation so far, oldest first:",
     conversation || "(nothing yet)",
-    ...(earlier.length ? ["", "Your own earlier outputs and the requests behind them:", ...earlier.map((l) => `- ${String(l).trim()}`)] : []),
-    ...(see.length ? ["", "Your last picture is attached, so you can see it."] : []),
+    ...(shown.lines.length ? ["", "Your own earlier outputs and the requests behind them, oldest first:", ...shown.lines] : []),
+    ...(see.length || shown.pictures.length ? ["", `Attached, so you can see them, in this order: ${[...see.map(() => "the picture the person just sent"), ...shown.pictures.map((p) => `[${p.id}]`)].join(", ")}.`] : []),
     "",
     "The new message:",
     turn.text || "(nothing was said)",
   ].join("\n");
-  if (!see.length) return text;
-  return [{ type: "text", text }, ...see.map((p) => ({ type: "image", media_type: p.media_type, data: Buffer.isBuffer(p.bytes) ? p.bytes.toString("base64") : String(p.data ?? "") }))];
+  if (!see.length && !shown.pictures.length) return text;
+  return [{ type: "text", text }, ...see.map(partOf), ...shown.pictures.map(partOf)];
 }
 
 // ── the answer ─────────────────────────────────────────────────────────────
@@ -252,11 +275,15 @@ const said = (v) => (typeof v === "string" ? v.trim() : "");
 const keyOf = (name) => String(name).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().replace(/^(?:the|an|a|your) /, "").replace(/ /g, "");
 
 /** The answer checked against the skills: {ok: true, decision} or {ok: false, why}. */
-export function checkDecision(answer, skills, { allowAsk = true } = {}) {
+export function checkDecision(answer, skills, { allowAsk = true, ids = [] } = {}) {
   if (!answer) return { ok: false, why: "the model's answer is not a JSON object" };
   const what = said(answer.do).toLowerCase();
   if (!DOES.includes(what)) return { ok: false, why: `the model's answer says do "${said(answer.do) || "nothing"}", which is not run, answer or ask` };
-  if (what === "answer") return said(answer.text) ? { ok: true, decision: { do: "answer", text: said(answer.text) } } : { ok: false, why: "the model chose to answer and gave no words" };
+  // The earlier output it is about: one of those shown, or none.
+  const about = said(answer.about).replace(/^\[|\]$/g, "");
+  if (about && !ids.includes(about)) return { ok: false, why: `the model said the message is about "${about}", which is not one of the earlier outputs shown` };
+  const on = about ? { about } : {};
+  if (what === "answer") return said(answer.text) ? { ok: true, decision: { do: "answer", text: said(answer.text), ...on } } : { ok: false, why: "the model chose to answer and gave no words" };
   if (what === "ask") {
     if (!allowAsk) return { ok: false, why: "the model asked a question where none may be asked" };
     return said(answer.question) ? { ok: true, decision: { do: "ask", question: said(answer.question) } } : { ok: false, why: "the model chose to ask and gave no question" };
@@ -281,7 +308,7 @@ export function checkDecision(answer, skills, { allowAsk = true } = {}) {
   const missing = texts.filter((i) => i.required && !inputs[i.name]).map((i) => i.name);
   if (missing.length) return { ok: false, why: `the model chose ${skill.id} and left its required input ${missing.join(", ")} empty` };
   const request = whole || Object.values(inputs).join("\n");
-  return { ok: true, decision: { do: "run", skill: skill.id, inputs, request, said: said(answer.said) } };
+  return { ok: true, decision: { do: "run", skill: skill.id, inputs, request, said: said(answer.said), ...on } };
 }
 
 /** The line for a message the model could not work out, naming what the agent makes. */
@@ -292,8 +319,8 @@ export function unclearLine(noun = "") {
 /**
  * The turn decided:
  *   {do: "as-before"}                       a process step, or a one-off message with nothing before it: work it as before, with no call
- *   {do: "run", skill, inputs, request, said}
- *   {do: "answer", text}
+ *   {do: "run", skill, inputs, request, said, about?}
+ *   {do: "answer", text, about?}           about: the id of the earlier output it is about
  *   {do: "ask", question}
  *   {do: "unclear", text, problems}         two bad answers, or no model: reply with `text` and record `problems`
  * Every decision but "as-before" carries `tries` (calls made) and `problems`
@@ -311,7 +338,7 @@ export async function decideTurn({ turn, me = {}, skills = [], earlier = [], see
     made++;
     let raw;
     try { raw = await ask(prompt); } catch (err) { problems.push(`the model could not be reached: ${err?.message ?? err}`); continue; }
-    const checked = checkDecision(parseAnswer(raw), skills, { allowAsk });
+    const checked = checkDecision(parseAnswer(raw), skills, { allowAsk, ids: earlierShown(earlier).ids });
     if (checked.ok) return { ...checked.decision, tries: made, problems };
     problems.push(checked.why);
   }
