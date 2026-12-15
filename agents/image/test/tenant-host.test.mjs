@@ -678,6 +678,28 @@ test("a mesh that takes no connection is given up on at the cap, and nothing wai
   assert.equal(log.asked, r.tries, "nothing tried after giving up");
 });
 
+test("the registrar is tried beside the mesh, and the adapter waits for both; the work only for the mesh", async () => {
+  const asked = [];
+  const answer = {};
+  const probe = (host, port) => { asked.push(`${host}:${port}`); return new Promise((r) => { answer[host] = r; }); };
+  const said = [];
+  const lines = [];
+  let done = null;
+  const both = watchNetwork("ws://mesh.dev.agentmesh.ai:4443", {
+    also: [["the registrar", "https://naming.dev.agentmesh.ai"], ["the mesh again", "ws://mesh.dev.agentmesh.ai:4443"], ["nothing", undefined]],
+    probe, write: (x) => said.push(x), say: (l) => lines.push(l),
+  }).then((r) => { done = r; });
+  assert.deepEqual(asked, ["mesh.dev.agentmesh.ai:4443", "naming.dev.agentmesh.ai:443"], "each address once, side by side; one it cannot read is skipped");
+  answer["mesh.dev.agentmesh.ai"]({ ok: true, ms: 300, tries: 2 });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(said.at(-1), { waiting: false, reached: true, ms: 300, tries: 2 }, "the work goes on once the mesh answers");
+  assert.equal(done, null, "the adapter still waits for the registrar");
+  answer["naming.dev.agentmesh.ai"]({ ok: true, ms: 3100, tries: 12 });
+  await both;
+  assert.deepEqual(done, { ok: true, ms: 300, tries: 2 }, "what the mesh said");
+  assert.match(lines.join("\n"), /the registrar \(naming\.dev\.agentmesh\.ai:443\) took a connection 3100 ms after the host started trying \(12 tries\)/);
+});
+
 test("the work is told to wait for the network, then what came of it; the file is written whole", async () => {
   const said = [];
   const lines = [];
