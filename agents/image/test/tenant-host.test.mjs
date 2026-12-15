@@ -14,7 +14,7 @@ import {
   modelDoor, readBundle, readTenantFile, relayRequestOf, rosterRow, workEnv,
   activityOf, busyOf, runSession, sessionEnd, wakeCaller, wakeServer, wakeWindows,
   ADAPTER_BIN, ADAPTER_MODULES, adapterPlaces, credentialText, draftPathOf, relayUpdates, resolveWorkUser, settleImage, usersToAdd, workUserOf,
-  hostPortOf, reachable, watchNetwork, writeNetworkFile, SESSION_RETRY,
+  hostPortOf, reachable, watchNetwork, writeNetworkFile, SESSION_RETRY, failedWords, contactsToSettle, adapterTakesNetworkWord, CONNECT_RACE_MS,
 } from "../tenant-host.mjs";
 import { EventEmitter } from "node:events";
 import { createServer as netServer, connect as netConnectReal } from "node:net";
@@ -141,7 +141,9 @@ test("the door answers an ordinary Anthropic client over loopback", async () => 
   const sent = [];
   const GW = "U" + "G".repeat(55);
   const asked = [];
+  const lines = [];
   const server = modelDoor({
+    log: (l) => lines.push(l),
     to: gatewayKey(async (h) => { asked.push(h); return GW; }),
     send: async (body) => {
       sent.push(body);
@@ -166,6 +168,8 @@ test("the door answers an ordinary Anthropic client over loopback", async () => 
     assert.equal(carried.relay, "v1");
     assert.equal(carried.path, "/v1/messages");
     assert.equal(JSON.stringify(carried).includes(PLACEHOLDER_KEY), false);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /^tenant host: model door: 200 in \d+ ms$/, "each call's length in one line, never its words");
   } finally {
     server.close();
   }
@@ -647,9 +651,43 @@ test("the mesh is tried with a new connection every quarter second until one is 
   assert.equal(r, null, "nothing taken while the network is not up");
   await advance(t, 100, 100);
   await found;
-  assert.deepEqual(r, { ok: true, ms: 600, tries: 7 }, "found on the first try after the network came up");
+  assert.deepEqual(r, { ok: true, ms: 600, tries: 7, failed: {} }, "found on the first try after the network came up; the unanswered ones were still waiting");
   assert.equal(log.asked, 6, "a new connection each time, not one left to the kernel's retries");
   assert.equal(log.dropped, log.asked, "every unanswered one dropped once one was taken");
+});
+
+test("after the first seconds the mesh is tried a second apart, and what came of each failed try is counted", async (t) => {
+  // Every try holds one of Cloud NAT's 64 ports for that address for 30 s or more, so the tries slow down.
+  t.mock.timers.enable(NETWORK_CLOCK);
+  const log = { asked: 0, dropped: 0 };
+  const refused = () => { const s = new EventEmitter(); s.destroy = () => { log.dropped += 1; }; log.asked += 1; process.nextTick(() => s.emit("error", Object.assign(new Error("unreachable"), { code: "EHOSTUNREACH" }))); return s; };
+  const connect = () => (log.asked < 2 ? refused() : unanswered(log)());
+  let r = null;
+  const gaveUp = reachable("mesh.dev.agentmesh.ai", 4443, { everyMs: 250, fastMs: 1000, slowEveryMs: 1000, tryMs: 500, capMs: 5000, connect }).then((x) => { r = x; });
+  await advance(t, 5000, 50);
+  await gaveUp;
+  assert.equal(r.ok, false);
+  assert.equal(r.tries, 8, "a quarter second apart for the first second (0, 0.25, 0.5, 0.75, 1 s), then a second apart (2, 3, 4 s)");
+  assert.deepEqual(r.failed, { EHOSTUNREACH: 2, "no answer": 6 }, "each failed try counted once, by what came of it");
+  assert.equal(failedWords(r.failed), "2 EHOSTUNREACH, 6 no answer");
+  assert.equal(failedWords({}), "");
+});
+
+test("contacts are settled by adapter commands only when there is someone to admit or a roster on file", () => {
+  assert.deepEqual(contactsToSettle(undefined, false), [], "a fresh container with nobody to admit: the adapter's defaults keep everyone outside the mesh out");
+  assert.deepEqual(contactsToSettle(" , ", false), []);
+  assert.deepEqual(contactsToSettle("", true), [["contacts", "default", "a2a", "block"]], "a roster on file is told again");
+  assert.deepEqual(contactsToSettle("Ana.Org@Example.com, bo@example.com", false), [["contacts", "default", "a2a", "block"], ["contacts", "admit", "ana.org@example.com"], ["contacts", "admit", "bo@example.com"]]);
+});
+
+test("the adapter is started beside the network wait only when it waits for the host's word itself", () => {
+  const places = { bin: "/usr/local/bin/agentmesh", modules: "/opt/agentmesh-layer/lib/node_modules/mesh-adapter/node_modules/" };
+  const asked = [];
+  assert.equal(adapterTakesNetworkWord(places, (f) => { asked.push(f.replace(/\\/g, "/")); return "const file = String(env.MESH_NETWORK_FILE ?? \"\").trim();"; }), true);
+  assert.deepEqual(asked, ["/opt/agentmesh-layer/lib/node_modules/mesh-adapter/mesh-adapter.mjs"], "its own file, beside its modules");
+  assert.equal(adapterTakesNetworkWord(places, () => "an older adapter"), false, "an older one is started after the word, as before");
+  assert.equal(adapterTakesNetworkWord(places, () => { throw new Error("ENOENT"); }), false);
+  assert.equal(CONNECT_RACE_MS, 300);
 });
 
 test("a real port that takes connections is found, and the connection is closed", async () => {
