@@ -62,7 +62,7 @@
 //     (AGENT_HOME, AGENT_PACKAGE, AGENT_DIR, ...).
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, chownSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, chownSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect as netConnect } from "node:net";
 import { createRequire } from "node:module";
@@ -116,6 +116,107 @@ export const ASLEEP_LINE = "tenant host: asleep";
 export const DEFAULT_IDLE_SECONDS = 120;
 export const DEFAULT_MAX_SECONDS = 3300;
 const BEAT_MS = 15_000;
+/** How often a waking adapter's session interface is asked whether it answers. */
+const ADAPTER_POLL_MS = 100;
+
+// ── the network, as the container starts ──────────────────────────────────
+// WHY. A Cloud Run container that sends through the tenant network (Direct
+// VPC egress and Cloud NAT) may reach nothing for its first seconds: Google
+// says so of Direct VPC egress, and the dev tenants saw 0.3 to 15 seconds
+// (2026-12-14). A connection asked for then is not refused, it goes
+// unanswered, and the kernel asks again only after 1, 3 and 7 seconds while
+// the adapter's WebSocket gives up on it after 10; an adapter started at once
+// connected seconds after the network was up, and that was most of a cold
+// first answer. So the host tries the mesh from the moment it starts, with a
+// new connection every quarter second (reachable), starts the adapter once
+// one is taken, and tells the work (NETWORK_FILE), whose live harness
+// connects its MCP servers only then (harness-serve.mjs networkUp).
+
+/** Where the work reads whether the container reaches the network yet
+ *  (harness-serve.mjs NETWORK_FILE, the same path): {"waiting": true} as the
+ *  container starts, then {"waiting": false, "reached": <bool>, "ms", "tries"}.
+ *  Written by root only; readable by every user. */
+export const NETWORK_FILE = "/tmp/agentmesh-network.json";
+/** The longest the adapter waits for the mesh to take a connection; after it
+ *  the adapter starts anyway, with its own retries. */
+export const NETWORK_WAIT_MS = 30_000;
+
+/** The host and port a mesh address connects to, or null. */
+export function hostPortOf(url) {
+  try {
+    const u = new URL(String(url));
+    const port = Number(u.port) || ({ "wss:": 443, "https:": 443, "ws:": 80, "http:": 80, "nats:": 4222, "tls:": 4222 })[u.protocol];
+    return u.hostname && port ? { host: u.hostname, port } : null;
+  } catch { return null; }
+}
+
+/**
+ * Whether host:port takes a TCP connection yet, tried until it does or
+ * `capMs` runs out: a new connection every `everyMs`, each given `tryMs`;
+ * the first to connect wins and every other is dropped. Nothing is sent on
+ * it. Resolves { ok, ms, tries }; never rejects.
+ */
+export function reachable(host, port, { everyMs = 250, tryMs = 3000, capMs = NETWORK_WAIT_MS, connect = netConnect } = {}) {
+  const began = Date.now();
+  return new Promise((resolve) => {
+    const open = new Set();
+    let tries = 0;
+    let done = false;
+    let again = null;
+    let cap = null;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      clearInterval(again);
+      clearTimeout(cap);
+      for (const s of open) { try { s.destroy(); } catch { /* gone */ } }
+      resolve({ ok, ms: Date.now() - began, tries });
+    };
+    const attempt = () => {
+      if (done) return;
+      tries += 1;
+      let s;
+      try { s = connect({ host, port }); } catch { return; }
+      open.add(s);
+      let t = null;
+      const drop = () => { clearTimeout(t); open.delete(s); try { s.destroy(); } catch { /* gone */ } };
+      t = setTimeout(drop, tryMs);
+      s.once("connect", () => { drop(); finish(true); });
+      s.once("error", drop);
+    };
+    again = setInterval(attempt, everyMs);
+    cap = setTimeout(() => finish(false), capMs);
+    attempt();
+  });
+}
+
+/** NETWORK_FILE written whole (a reader never sees half of it), readable by all. */
+export function writeNetworkFile(said, file = NETWORK_FILE) {
+  try {
+    writeFileSync(`${file}.next`, `${JSON.stringify(said)}\n`, { mode: 0o644 });
+    renameSync(`${file}.next`, file);
+  } catch (err) {
+    log(`tenant host: the work could not be told about the network (${err?.message ?? err}); its live harness goes on without the word`);
+  }
+}
+
+/**
+ * The mesh tried from now on: the work told to wait (NETWORK_FILE), then told
+ * what came of it. Resolves reachable()'s answer, or { ok: null } for an
+ * address it cannot read, which nothing waits for.
+ */
+export function watchNetwork(url, { probe = reachable, write = writeNetworkFile, say = log } = {}) {
+  const at = hostPortOf(url);
+  if (!at) return Promise.resolve({ ok: null, ms: 0, tries: 0 });
+  write({ waiting: true });
+  return probe(at.host, at.port).then((r) => {
+    write({ waiting: false, reached: r.ok, ms: r.ms, tries: r.tries });
+    say(r.ok
+      ? `tenant host: the mesh (${at.host}:${at.port}) took a connection ${r.ms} ms after the host started trying (${r.tries} ${r.tries === 1 ? "try" : "tries"})`
+      : `tenant host: the mesh (${at.host}:${at.port}) took no connection in ${Math.round(r.ms / 1000)} s (${r.tries} tries); the adapter is started anyway, with its own retries`);
+    return r;
+  });
+}
 export const TENANT_FILE = join(here, "tenant.json");
 export const DESCRIPTOR_TAG = "descriptor-statement-v1";
 const RELAY_HEADERS = ["anthropic-version", "anthropic-beta", "accept", "content-type"];
@@ -895,8 +996,20 @@ export function settleImage({ root = "/", tenantFile = join(root, "opt", "tenant
 
 // ── start ─────────────────────────────────────────────────────────────────
 
+/** An adapter command, as mesh, without holding up the host: resolves its
+ *  exit status and the end of what it said. */
 function asMesh(bin, args, env) {
-  return spawnSync(bin, args, { env, uid: MESH_USER.uid, gid: MESH_USER.gid, encoding: "utf8", timeout: 60_000 });
+  return new Promise((resolve) => {
+    let said = "";
+    let child;
+    try { child = spawn(bin, args, { env, uid: MESH_USER.uid, gid: MESH_USER.gid, stdio: ["ignore", "pipe", "pipe"] }); } catch (err) { resolve({ status: 127, said: String(err?.message ?? err) }); return; }
+    const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* gone */ } }, 60_000);
+    const take = (d) => { said = (said + d).slice(-4000); };
+    child.stdout?.on("data", take);
+    child.stderr?.on("data", take);
+    child.on("error", (err) => { clearTimeout(timer); resolve({ status: 127, said: String(err?.message ?? err) }); });
+    child.on("close", (code) => { clearTimeout(timer); resolve({ status: code, said }); });
+  });
 }
 
 async function main() {
@@ -931,12 +1044,16 @@ async function main() {
   const gateway = String(process.env.TENANT_MODEL_GATEWAY ?? DEFAULT_GATEWAY).trim();
   const waker = String(process.env.TENANT_WAKER ?? "").trim();
   const windows = wakeWindows(process.env);
-  const bornAt = Date.now();
+  // The container's start, as near as this process knows it: its own.
+  const bornAt = Date.now() - Math.round(process.uptime() * 1000);
   let state = "starting";
   if (process.getuid?.() !== 0) throw new Error("the tenant host runs as root, so the key and the work can be kept apart");
   if (!name || !handle) throw new Error("TENANT_AGENT_NAME and TENANT_AGENT_HANDLE are the deployment manager's to set, and are not set");
   if (!waker) throw new Error("TENANT_WAKER is the deployment manager's to set, and is not set, so nothing could wake this agent");
   const bundle = readBundle(raw);
+  // The mesh, tried from now on (watchNetwork): a wake starts the adapter
+  // once it takes a connection.
+  const network = watchNetwork(meshUrlOf(bundle.servers));
   const tenant = readTenantFile(existsSync(TENANT_FILE) ? readFileSync(TENANT_FILE, "utf8") : "{}");
   const places = adapterPlaces(tenant, process.env);
   const workUser = tenant.agent_user;
@@ -985,12 +1102,17 @@ async function main() {
     // (a try carries the public adapter, whose built-in ones are prod's).
     ...adapterAddresses(process.env),
   };
+  // Each is a whole adapter command, about a second on a starting container:
+  // run while the host goes on and the network is tried, and waited for
+  // before the adapter starts.
   const contacts = [["contacts", "default", "a2a", "block"],
     ...String(process.env.TENANT_ADMIT ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean).map((h) => ["contacts", "admit", h])];
-  for (const args of contacts) {
-    const r = asMesh(places.bin, args, meshEnv);
-    if (r.status !== 0) log(`agentmesh ${args.join(" ")} did not take: ${(r.stderr || r.stdout || "").trim().split("\n").pop()}`);
-  }
+  const prepared = (async () => {
+    for (const args of contacts) {
+      const r = await asMesh(places.bin, args, meshEnv);
+      if (r.status !== 0) log(`agentmesh ${args.join(" ")} did not take: ${(r.said || "").trim().split("\n").pop()}`);
+    }
+  })();
 
   const sup = await import(pathToFileURL(join(here, "supervisor.mjs")).href);
   const api = async () => {
@@ -1025,11 +1147,16 @@ async function main() {
     const cold = wakes === 1;
     const t0 = Date.now();
     state = "waking";
+    // The work's own server, started at once (warmWork): what it reaches out
+    // for waits for the network itself (NETWORK_FILE).
+    warmWork({ entrypoint, baseEnv: process.env, tenant, agentDir: process.env.AGENT_DIR ?? "/opt/agent", user: workUser });
+    // The adapter, once its contacts are set and the mesh takes a connection.
+    await prepared;
+    await network;
+    const waitedMs = Date.now() - t0;
     const adapter = spawn(places.bin, ["start", "--inbox", "--name", name, "--unattended"], {
       env: meshEnv, uid: MESH_USER.uid, gid: MESH_USER.gid, stdio: ["ignore", "inherit", "inherit"],
     });
-    // The work's own server, started while the adapter connects (warmWork).
-    warmWork({ entrypoint, baseEnv: process.env, tenant, agentDir: process.env.AGENT_DIR ?? "/opt/agent", user: workUser });
     let exited = null;
     const died = new Promise((r) => adapter.on("exit", (code, signal) => { exited = String(signal ?? code); r(exited); }));
     const stopAdapter = async () => {
@@ -1047,8 +1174,8 @@ async function main() {
           const r = await sup.fetchLocal(sup.dialOf(a, "/version"), { headers: { authorization: `Bearer ${a.token}` }, signal: AbortSignal.timeout(5000) });
           if (r.ok) break;
         } catch { /* not yet */ }
-        if (i >= 240) throw new Error("the adapter did not answer its session interface in two minutes");
-        await new Promise((r) => setTimeout(r, 500));
+        if (Date.now() - t0 - waitedMs > 120_000) throw new Error("the adapter did not answer its session interface in two minutes");
+        await new Promise((r) => setTimeout(r, ADAPTER_POLL_MS));
       }
     } catch (err) {
       await stopAdapter();
@@ -1077,7 +1204,7 @@ async function main() {
     }).start();
     const readyMs = Date.now() - t0;
     state = "serving";
-    log(`${READY_LINE} ${handle} (${cold ? `cold, ${Date.now() - bornAt} ms since the container started` : "warm"}; the adapter answered in ${readyMs} ms)`);
+    log(`${READY_LINE} ${handle} (${cold ? `cold, ${Date.now() - bornAt} ms since the container started` : "warm"}; the adapter answered in ${readyMs} ms${waitedMs >= 50 ? `, ${waitedMs} ms of it waiting for its contacts and the network` : ""})`);
     return {
       readyMs,
       died,
@@ -1105,7 +1232,7 @@ async function main() {
   server.headersTimeout = 0;
   server.listen(Number(process.env.PORT || 8080), "0.0.0.0");
   state = "asleep";
-  log(`${ASLEEP_LINE} ${handle}: waiting to be woken by ${waker}`);
+  log(`${ASLEEP_LINE} ${handle}: waiting to be woken by ${waker} (${Date.now() - bornAt} ms after the container started)`);
   process.on("SIGTERM", () => process.exit(0));
   process.on("SIGINT", () => process.exit(0));
 }

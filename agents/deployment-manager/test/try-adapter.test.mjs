@@ -469,7 +469,7 @@ test("a harness try is built on the harness's image from the catalogue, with the
   assert.equal(ins.harness.name, "claude-agent-sdk");
   const catalogue = readFileSync(join(IMAGE, "bases", "tenant-harnesses.json"), "utf8");
   const layer = readLayer(ins, { settings: T, readFile: (p) => (p.endsWith("tenant-harnesses.json") ? catalogue : layerFiles()[Object.keys(layerFiles()).find((k) => p.endsWith(k.split("/").pop())) ?? ""] ?? "x") });
-  assert.equal(layer.harness, "us-east1-docker.pkg.dev/example-tenants/tries/harness-claude-agent-sdk:0.3.323-6");
+  assert.equal(layer.harness, "us-east1-docker.pkg.dev/example-tenants/tries/harness-claude-agent-sdk:0.3.323-7");
   const cfg = buildConfig(ins, resourcesFor(ins).image, null, layer);
   assert.ok(!JSON.stringify(cfg.steps).includes("$"), "no dollar sign in any step");
   // The harness's files are carried in before the first build, which reads the written Dockerfile.

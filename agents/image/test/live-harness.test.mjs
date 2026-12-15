@@ -10,9 +10,12 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { answerOne, makeLive, nextTurnPrompt } from "../bases/tenant-harness/harness-serve.mjs";
-import { finalWordsOf, liveConfig, modelOf } from "../bases/tenant-harness/opencode-live.mjs";
-import { inputQueue, liveSession } from "../bases/tenant-harness/claude-agent-sdk-run.mjs";
+import { EventEmitter } from "node:events";
+import { createServer } from "node:http";
+import { answerOne, makeLive, networkUp, nextTurnPrompt, turnTiming } from "../bases/tenant-harness/harness-serve.mjs";
+import { finalWordsOf, liveConfig, modelOf, startLive as startOpencode, warmReads } from "../bases/tenant-harness/opencode-live.mjs";
+import { inputQueue, liveSession, startLive as startSdk } from "../bases/tenant-harness/claude-agent-sdk-run.mjs";
+import { timingLine } from "../http-agent.mjs";
 
 const tmp = (p) => mkdtempSync(join(process.env.TEMP || tmpdir(), p));
 
@@ -201,4 +204,109 @@ test("Claude Agent SDK: one session takes each message as it comes, and each tur
   assert.deepEqual(a.tools, ["Read"]);
   assert.deepEqual(fed, ["one", "two"]);
   await s.close();
+});
+
+// ── waking: the network first, then the first conversation's session ─────
+
+test("the live harness waits for the tenant host's word on the network; with no word, nothing waits", async () => {
+  const dir = tmp("network-");
+  const file = join(dir, "agentmesh-network.json");
+  assert.deepEqual((await networkUp({ file })).up, null, "no tenant host: no wait");
+  writeFileSync(file, JSON.stringify({ waiting: true }));
+  setTimeout(() => writeFileSync(file, JSON.stringify({ waiting: false, reached: true, ms: 900, tries: 4 })), 150);
+  const n = await networkUp({ file, everyMs: 20 });
+  assert.equal(n.up, true);
+  assert.ok(n.waitedMs >= 140, `it waited for the word (${n.waitedMs} ms)`);
+  writeFileSync(file, JSON.stringify({ waiting: true }));
+  const gaveUp = await networkUp({ file, everyMs: 20, waitMs: 100 });
+  assert.equal(gaveUp.up, false, "a host that never says goes on after the wait");
+});
+
+test("makeLive hands the start the network to wait on, and a turn says where its time went in numbers only", async () => {
+  const env = envFor();
+  let given = null;
+  const s = standIn();
+  const live = makeLive({ env, network: Promise.resolve({ up: true, waitedMs: 7 }), start: async (e, o) => { given = o.network; return s.start(e, o); } });
+  const a = await answerOne("hi", env, { key: "k", live });
+  assert.ok(given && typeof given.then === "function");
+  assert.equal(live.stats.networkMs, 7);
+  assert.equal(a.body.timing.session, "new");
+  assert.equal(a.body.timing.first_step_ms, 1);
+  assert.equal(a.body.timing.network_wait_ms, 7);
+  assert.ok(Object.values(a.body.timing).every((v) => v === null || Number.isFinite(v) || /^[a-z' ]+$/.test(v)));
+  assert.deepEqual(turnTiming(12.4, null, null), { turn_ms: 12, session: "run once" });
+});
+
+/** A stand-in opencode server: what startLive asks of it, recorded. */
+async function fakeOpencode() {
+  const asked = [];
+  let sessions = 0;
+  const server = createServer((req, res) => {
+    asked.push(`${req.method} ${req.url}`);
+    let body = "";
+    req.on("data", (d) => { body += d; }).on("end", () => {
+      res.setHeader("content-type", "application/json");
+      if (req.url === "/event") { res.setHeader("content-type", "text/event-stream"); res.write("\n"); return; }
+      if (req.method === "POST" && req.url === "/session") { sessions += 1; res.end(JSON.stringify({ id: `ses_${sessions}` })); return; }
+      res.end("{}");
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const spawnImpl = () => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => {};
+    setTimeout(() => child.stdout.emit("data", `opencode server listening on ${url}\n`), 5);
+    return child;
+  };
+  return { asked, spawnImpl, close: () => { server.closeAllConnections?.(); server.close(); } };
+}
+
+const opencodeEnv = { AGENT_MODEL: "model-gateway/house-stack", MODEL_PROTOCOL: "anthropic-messages", MODEL_ENDPOINT: "http://127.0.0.1:8790", AGENT_HOME: tmp("oc-home-") };
+
+test("opencode: the first conversation's session and opencode's lazy parts are made as it wakes, once the network is up; the first open takes that session", async () => {
+  const oc = await fakeOpencode();
+  let up;
+  const network = new Promise((r) => { up = r; });
+  const h = await startOpencode(opencodeEnv, { spawnImpl: oc.spawnImpl, bin: "opencode", network, log: () => {} });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.ok(!oc.asked.some((a) => a.startsWith("POST /session") || a.includes("/mcp")), "nothing that reaches the MCP servers before the network is up");
+  up({ up: true, waitedMs: 1 });
+  const first = await h.open({ title: "conversation" });
+  assert.equal(first.id, "ses_1", "the session made ahead");
+  for (let i = 0; i < 50 && h.warm.ms === null; i++) await new Promise((r) => setTimeout(r, 20));
+  for (const p of warmReads(modelOf(opencodeEnv))) assert.ok(oc.asked.includes(`GET ${p}`), `read ${p} while waking`);
+  assert.ok(warmReads(modelOf(opencodeEnv)).includes("/mcp") && warmReads(modelOf(opencodeEnv)).some((p) => p.startsWith("/find/file")));
+  assert.equal(h.warm.reads, warmReads(modelOf(opencodeEnv)).length);
+  const second = await h.open({ title: "conversation" });
+  assert.equal(second.id, "ses_2", "taken once: the next conversation makes its own");
+  assert.equal(oc.asked.filter((a) => a === "POST /session").length, 2);
+  h.stop();
+  oc.close();
+});
+
+test("Claude Agent SDK: the spare process, which connects the MCP servers, starts only once the network is up", async () => {
+  const events = [];
+  let up;
+  const network = new Promise((r) => { up = r; });
+  const sdk = { query: () => ({}), prewarm: async () => { events.push("prewarm"); return { close() {} }; } };
+  const started = startSdk({ ANTHROPIC_BASE_URL: "http://127.0.0.1:8790", AGENT_PACKAGE: tmp("sdk-pkg-") }, { sdk, network, log: () => {} });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(events, [], "no spare before the network");
+  events.push("network");
+  up({ up: true, waitedMs: 50 });
+  (await started).stop();
+  assert.deepEqual(events, ["network", "prewarm"]);
+});
+
+test("http-agent logs how long the agent's own server took, with its timing in numbers and plain words only", () => {
+  const lines = [];
+  timingLine(1234.4, { turn_ms: 1200, first_step_ms: 640, session: "new", leaked: "the person's words: Hi!", "Bad Key": 3, nested: { a: 1 } }, (l) => lines.push(l));
+  const m = JSON.parse(lines[0]);
+  assert.equal(m.severity, "INFO");
+  assert.equal(m.message, "[http-agent] the agent's own server answered in 1234 ms (turn_ms 1200, first_step_ms 640, session new)");
+  timingLine(10, undefined, (l) => lines.push(l));
+  assert.equal(JSON.parse(lines[1]).message, "[http-agent] the agent's own server answered in 10 ms");
 });

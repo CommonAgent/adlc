@@ -155,7 +155,11 @@ export function finalWords(messages) {
 // What the one-shot runner keeps is kept: the same options (optionsFor, with
 // the job folders' root granted), and only the final words as the reply.
 //
-//   startLive(env, { log }) -> { open() -> session, stop(), harness, startedMs }
+// The spare connects the package's MCP servers as it starts, so it is started
+// once the network is up (`network`, harness-serve.mjs networkUp): a server
+// asked for before the container reaches the network is not reached.
+//
+//   startLive(env, { log, network }) -> { open() -> session, stop(), harness, startedMs }
 //   session.send(prompt, { timeoutMs }) -> { ok, text, errors, steps, tools, firstStepMs }
 
 /** A prompt the SDK reads as a stream: each message pushed, until ended. */
@@ -229,7 +233,7 @@ export function liveSession(q, queue, { log = () => {} } = {}) {
   };
 }
 
-export async function startLive(env, { log = (s) => process.stderr.write(`${s}\n`), sdk = null } = {}) {
+export async function startLive(env, { log = (s) => process.stderr.write(`${s}\n`), sdk = null, network = null } = {}) {
   if (!env.ANTHROPIC_BASE_URL) throw new Error("ANTHROPIC_BASE_URL is not set, so there is no model door to call");
   const { query, prewarm } = sdk ?? await import("@anthropic-ai/claude-agent-sdk");
   const options = { ...optionsFor(env), stderr: (d) => process.stderr.write(d) };
@@ -239,6 +243,7 @@ export async function startLive(env, { log = (s) => process.stderr.write(`${s}\n
     if (typeof prewarm !== "function") return null;
     try { return await prewarm({ options }); } catch (e) { log(`claude-agent-sdk live: no spare process (${e?.message ?? e}); a new conversation starts its own`); return null; }
   };
+  if (network) await network;
   spare = await warm();
   const startedMs = Date.now() - began;
   return {

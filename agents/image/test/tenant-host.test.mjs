@@ -14,7 +14,10 @@ import {
   modelDoor, readBundle, readTenantFile, relayRequestOf, rosterRow, workEnv,
   activityOf, busyOf, runSession, sessionEnd, wakeCaller, wakeServer, wakeWindows,
   ADAPTER_BIN, ADAPTER_MODULES, adapterPlaces, credentialText, draftPathOf, relayUpdates, resolveWorkUser, settleImage, usersToAdd, workUserOf,
+  hostPortOf, reachable, watchNetwork, writeNetworkFile,
 } from "../tenant-host.mjs";
+import { EventEmitter } from "node:events";
+import { createServer as netServer, connect as netConnectReal } from "node:net";
 import { appendFileSync } from "node:fs";
 // The fleet supervisor is the host's own program, not one of these tools: on
 // AgentMesh it is fleet-manager/runtime/fleet/supervisor.mjs. Name it with
@@ -591,4 +594,62 @@ test("as the agent wakes, an outside agent's own server is started with --warm, 
   assert.equal(calls[0].opts.env.KEEP, "yes");
   assert.equal(calls[0].opts.env.ANTHROPIC_BASE_URL, MODEL_URL);
   assert.ok(!("AGENTMESH_CREDENTIALS_JSON" in calls[0].opts.env) && !("TENANT_WAKER" in calls[0].opts.env), "never the key or the host's settings");
+});
+
+// ── the network, as the container starts ────────────────────────────────
+
+/** A connection that never answers, as the tenant network's first seconds
+ *  leave one; it counts how many were dropped. */
+function unanswered(log) {
+  return () => { const s = new EventEmitter(); s.destroy = () => { log.dropped += 1; }; log.asked += 1; return s; };
+}
+
+test("the mesh's address gives the host and port the adapter connects to", () => {
+  assert.deepEqual(hostPortOf("ws://mesh.dev.agentmesh.ai:4443"), { host: "mesh.dev.agentmesh.ai", port: 4443 });
+  assert.deepEqual(hostPortOf("wss://mesh.agentmesh.ai"), { host: "mesh.agentmesh.ai", port: 443 });
+  assert.deepEqual(hostPortOf("nats://10.0.0.5"), { host: "10.0.0.5", port: 4222 });
+  assert.equal(hostPortOf("not an address"), null);
+});
+
+test("the mesh is tried with a new connection every quarter second until one is taken; every other is dropped", async () => {
+  // Nothing answers for the first ~0.6 s, as a starting container's network; then the port takes connections.
+  const log = { asked: 0, dropped: 0 };
+  const server = netServer((c) => c.destroy());
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+  const began = Date.now();
+  const connect = (o) => (Date.now() - began < 600 ? unanswered(log)() : netConnectReal(o));
+  const r = await reachable("127.0.0.1", port, { everyMs: 100, tryMs: 3000, capMs: 5000, connect });
+  server.close();
+  assert.equal(r.ok, true);
+  assert.ok(r.ms >= 550 && r.ms < 1500, `found within a try of the network coming up (${r.ms} ms)`);
+  assert.ok(r.tries >= 6, "a new connection each time, not one left to the kernel's retries");
+  assert.equal(log.dropped, log.asked, "every unanswered one dropped once one was taken");
+});
+
+test("a mesh that takes no connection is given up on after the cap, and nothing waits longer", async () => {
+  const log = { asked: 0, dropped: 0 };
+  const r = await reachable("10.255.255.1", 4443, { everyMs: 50, tryMs: 1000, capMs: 400, connect: unanswered(log) });
+  assert.equal(r.ok, false);
+  assert.ok(r.ms >= 400 && r.ms < 1000);
+  assert.equal(log.dropped, log.asked);
+});
+
+test("the work is told to wait for the network, then what came of it; the file is written whole", async () => {
+  const said = [];
+  const lines = [];
+  const r = await watchNetwork("ws://mesh.dev.agentmesh.ai:4443", { probe: async (host, port) => ({ ok: host === "mesh.dev.agentmesh.ai" && port === 4443, ms: 812, tries: 4 }), write: (x) => said.push(x), say: (l) => lines.push(l) });
+  assert.equal(r.ok, true);
+  assert.deepEqual(said, [{ waiting: true }, { waiting: false, reached: true, ms: 812, tries: 4 }]);
+  assert.match(lines[0], /took a connection 812 ms after/);
+  // An address it cannot read: nothing written, nothing waits.
+  const none = [];
+  assert.deepEqual(await watchNetwork("", { write: (x) => none.push(x) }), { ok: null, ms: 0, tries: 0 });
+  assert.equal(none.length, 0);
+  const dir = tmp("network-");
+  const file = join(dir, "agentmesh-network.json");
+  writeNetworkFile({ waiting: true }, file);
+  writeNetworkFile({ waiting: false, reached: true, ms: 5, tries: 1 }, file);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { waiting: false, reached: true, ms: 5, tries: 1 });
+  assert.ok(!existsSync(`${file}.next`));
 });
