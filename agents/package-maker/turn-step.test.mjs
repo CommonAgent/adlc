@@ -10,7 +10,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  CONVERSATION_BUDGET, TURN_FORMAT, checkDecision, decideTurn, fileOf, newestPart, parseAnswer, promptFor, readTurn, skillsOf, unclearLine, writeQuestion,
+  CONVERSATION_BUDGET, SEE_MAX, TURN_FORMAT, checkDecision, decideTurn, fileOf, newestPart, parseAnswer, promptFor, readTurn, skillsOf, unclearLine, writeQuestion,
 } from "./shared/turn-step.mjs";
 
 const DESCRIPTOR = { name: "Picture maker", offerings: [
@@ -152,12 +152,50 @@ test("a picture to see goes as a part; a long conversation is cut at its start, 
   try {
     const parts = promptFor({ turn: inRoom(j, "what colour is her sweater?"), skills: SKILLS, see: [{ media_type: "image/jpeg", bytes: Buffer.from("jpg") }], earlier: ["Picture.jpg, made from: a mother and her daughter in a kitchen"] });
     assert.equal(parts[0].type, "text");
-    assert.match(parts[0].text, /Your own earlier outputs and the requests behind them:\n- Picture\.jpg, made from: a mother and her daughter in a kitchen/);
+    assert.match(parts[0].text, /Your own earlier outputs and the requests behind them, oldest first:\n- Picture\.jpg, made from: a mother and her daughter in a kitchen/);
     assert.deepEqual(parts[1], { type: "image", media_type: "image/jpeg", data: Buffer.from("jpg").toString("base64") });
     const long = "x".repeat(CONVERSATION_BUDGET + 10) + "the end";
     const cut = newestPart(long);
     assert.match(cut, /^\(The start of the conversation is left out here: 17 characters\. The newest part follows\.\)/);
     assert.ok(cut.endsWith("the end"));
+  } finally { j.close(); }
+});
+
+test("a message about an earlier output, not the newest, is answered about that one; the model sees each by its id, and asks when it cannot tell", async () => {
+  const j = job();
+  try {
+    const pic = (n) => ({ media_type: "image/jpeg", bytes: Buffer.from(`jpg${n}`) });
+    const earlier = [
+      { id: "p1", line: "Picture: Mother and daughter.jpg, made from: a mother in a green sweater and her daughter, standing", image: pic(1) },
+      { id: "p2", line: "Picture: Image of a dog.jpg, made from: another of a dog", image: pic(2) },
+      "How your last piece here was made: a model, to say only when asked.",
+    ];
+    const turn = inRoom(j, "what colour is her sweater?");
+    const parts = promptFor({ turn, skills: SKILLS, earlier });
+    assert.match(parts[0].text, /- \[p1\] Picture: Mother and daughter\.jpg[^\n]*\n- \[p2\] Picture: Image of a dog\.jpg[^\n]*\n- How your last piece/);
+    assert.match(parts[0].text, /Attached, so you can see them, in this order: \[p1\], \[p2\]\./);
+    assert.match(parts[0].text, /"about":"<the id of the earlier output/);
+    assert.match(parts[0].text, /need not be the newest/);
+    assert.deepEqual(parts.slice(1).map((x) => Buffer.from(x.data, "base64").toString()), ["jpg1", "jpg2"]);
+    const { ask } = answers({ format: TURN_FORMAT, do: "answer", about: "p1", text: "Her sweater is green." });
+    const d = await decideTurn({ turn, skills: SKILLS, earlier, ask });
+    assert.deepEqual([d.do, d.about, d.text], ["answer", "p1", "Her sweater is green."]);
+    const run = await decideTurn({ turn: inRoom(j, "make her sweater red"), skills: SKILLS, earlier, ask: answers({ format: TURN_FORMAT, do: "run", skill: "change-a-picture", about: "[p1]", inputs: { "the change": "make her sweater red" } }).ask });
+    assert.deepEqual([run.do, run.skill, run.about], ["run", "change-a-picture", "p1"], "the id is read with or without its brackets");
+    // An id that was never shown is not used: one more try, then a plain line.
+    const bad = await decideTurn({ turn, skills: SKILLS, earlier, ask: answers({ format: TURN_FORMAT, do: "answer", about: "p9", text: "Green." }).ask });
+    assert.equal(bad.do, "unclear");
+    assert.match(bad.problems[0], /"p9", which is not one of the earlier outputs shown/);
+    const q = await decideTurn({ turn: inRoom(j, "do the same with the other one"), skills: SKILLS, earlier, ask: answers({ format: TURN_FORMAT, do: "ask", question: "Which picture do you mean?" }).ask });
+    assert.deepEqual([q.do, q.question], ["ask", "Which picture do you mean?"]);
+    // Only the newest SEE_MAX pictures are shown; every line still is.
+    const many = Array.from({ length: SEE_MAX + 2 }, (_, i) => ({ id: `p${i + 1}`, line: `Picture ${i + 1}`, image: pic(i + 1) }));
+    const capped = promptFor({ turn, skills: SKILLS, earlier: many });
+    assert.equal(capped.length, 1 + SEE_MAX);
+    assert.equal(Buffer.from(capped[1].data, "base64").toString(), "jpg3");
+    assert.match(capped[0].text, /\[p1\] Picture 1/);
+    // Lines alone, as an agent without pictures keeps them, read as before.
+    assert.equal(typeof promptFor({ turn, skills: SKILLS, earlier: ["Your last search: heat pumps"] }), "string");
   } finally { j.close(); }
 });
 
