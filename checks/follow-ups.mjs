@@ -21,7 +21,10 @@
 // rest as it was." The agent takes the follow-up when the mark
 // reaches its work: a call it makes out (a model, a search), its reply, or
 // what it delivers. An agent that does the follow-up's words alone, or stops
-// on them, has ignored it.
+// on them, has ignored it. It is run twice, once for each way a host hands
+// the turn context (HOSTS): in the job folder, as the container runner does,
+// and among the message's files under their refs' tails, as a fleet adapter
+// does. It must take the follow-up on both.
 //
 // What it runs: the offering's run command (agent-runtime-requirements.json),
 // with node, in a folder of its own, with nothing of this machine's
@@ -222,6 +225,42 @@ export function checkPackage(dir, { node = process.execPath, seconds = RUN_SECON
   if (!run?.command?.length) return { name, offering: offering.id, kind: "harness", passed: true, why: "a harness answers it, and the host hands its harness the conversation on every turn" };
   if (run.command[0] !== "node") return { name, offering: offering.id, kind: "ran", passed: false, why: `its command runs ${run.command[0]}, and the check runs only node, where it can answer every call out itself` };
 
+  const request = firstRequest(offering);
+  const earlier = earlierOutput(offering, request);
+  // Both hosts' ways of handing the turn context: an agent the container
+  // runner runs reads it in the job folder, one a fleet adapter runs reads it
+  // among the message's files, and a package is run by either.
+  let calls = 0;
+  for (const host of HOSTS) {
+    const r = turnOn(host, { dir, name, offering, run, requirements, request, earlier, node, seconds });
+    if (!r.passed) return { name, offering: offering.id, kind: "ran", passed: false, why: `${host.says}${r.why}`, calls: r.calls };
+    calls += r.calls;
+  }
+  return { name, offering: offering.id, kind: "ran", passed: true, why: "the earlier request reached its work on both hosts' layouts", calls };
+}
+
+/**
+ * The two ways a host hands the turn context, as the check lays them out:
+ *   job    the container runner (agents/image/one-message.mjs,
+ *          takeConversation): conversation.json in MESH_JOB_DIR, each file
+ *          its turns carried under conversation/ with its path written in
+ *   files  a fleet adapter (mesh-adapter receiveFiles): conversation.json and
+ *          the files its turns carried among the message's files, each saved
+ *          as "<the last 8 characters of its ref>-<its name>", and the turns
+ *          name refs
+ * `says` begins a finding on that host; the first host's says nothing, so its
+ * finding reads as it always has.
+ */
+const HOSTS = [
+  { layout: "job", says: "" },
+  { layout: "files", says: "where the turn context comes among the message's files (a fleet adapter's way), " },
+];
+
+/** A ref as the platform's store names one, for the files layout. */
+const refOf = (what) => `art_followupcheck${what}`.padEnd(24, "0");
+
+/** One run of the offering as the next turn, on one host's layout: {passed, why, calls}. */
+function turnOn(host, { dir, name, offering, run, requirements, request, earlier, node, seconds }) {
   const at = mkdtempSync(join(tmpdir(), "follow-up-check-"));
   try {
     const job = join(at, "job");
@@ -229,17 +268,21 @@ export function checkPackage(dir, { node = process.execPath, seconds = RUN_SECON
     const work = join(at, "work");
     const given = join(at, "in");
     for (const d of [job, records, work, given, join(job, "conversation"), join(at, "tmp")]) mkdirSync(d, { recursive: true });
-    const request = firstRequest(offering);
-    const earlier = earlierOutput(offering, request);
-    const earlierPath = join(job, "conversation", `2-${earlier.name}`);
+    const onFleet = host.layout === "files";
+    // A fleet adapter saves what a message brings under its ref's tail.
+    const saved = (ref, fileName) => join(given, `${ref.slice(-8)}-${fileName}`);
+    const earlierRef = refOf("earlier1");
+    const earlierPath = onFleet ? saved(earlierRef, earlier.name) : join(job, "conversation", `2-${earlier.name}`);
     writeFileSync(earlierPath, earlier.bytes);
     const answered = `Here is what you asked for: ${earlier.name}.`;
-    writeFileSync(join(job, "conversation.json"), `${JSON.stringify({ format: "agentmesh-conversation-v1", context_id: null, turns: [
+    const conversationPath = onFleet ? saved(refOf("conversa"), "conversation.json") : join(job, "conversation.json");
+    const earlierFile = onFleet ? { name: earlier.name, media_type: earlier.media_type, ref: earlierRef } : { name: earlier.name, media_type: earlier.media_type, path: earlierPath };
+    writeFileSync(conversationPath, `${JSON.stringify({ format: "agentmesh-conversation-v1", context_id: null, turns: [
       { from: "requester", by: "Jun Park", text: request, at: "2026-12-15T17:00:00.000Z", files: [] },
-      { from: "agent", text: answered, at: "2026-12-15T17:01:00.000Z", files: [{ name: earlier.name, media_type: earlier.media_type, path: earlierPath }] },
+      { from: "agent", text: answered, at: "2026-12-15T17:01:00.000Z", files: [earlierFile] },
     ] }, null, 2)}\n`);
     const quote = (t) => t.split("\n").map((l) => `> ${l}`).join("\n");
-    const room = join(given, "room-conversation.md");
+    const room = onFleet ? saved(refOf("roomconv"), "room-conversation.md") : join(given, "room-conversation.md");
     writeFileSync(room, [
       "# The conversation in \"Follow-up check\"", "", "Work room: follow-up-check", "",
       "Everything said in this work room, oldest first, with who said it and what was attached.", "",
@@ -254,6 +297,7 @@ export function checkPackage(dir, { node = process.execPath, seconds = RUN_SECON
     writeFileSync(messageFile, FOLLOW_UP);
     const argv = run.command.slice(1).map((a) => inPackage(fill(a, values), dir));
     const sent = [{ path: room, media_type: "text/markdown" }];
+    if (onFleet) sent.push({ path: conversationPath, media_type: "application/json" }, { path: earlierPath, media_type: earlier.media_type });
     for (const f of exampleFiles(offering, dir)) { const p = join(given, f.name); copyFileSync(f.path, p); sent.push({ path: p, media_type: f.media_type }); }
     for (const f of sent) for (const frag of run.per_file ?? []) argv.push(fill(frag, { ...values, file_path: f.path, file_media_type: f.media_type }));
     const guard = join(at, "guard.mjs");
@@ -264,7 +308,7 @@ export function checkPackage(dir, { node = process.execPath, seconds = RUN_SECON
       PATH: process.env.PATH ?? "", ...(process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
       TEMP: join(at, "tmp"), TMP: join(at, "tmp"), TMPDIR: join(at, "tmp"), HOME: at, USERPROFILE: at,
       ...declaredEnv(requirements), ...MODEL_ENV,
-      MESH_JOB_DIR: job, MESH_CONVERSATION_FILE: join(job, "conversation.json"), FOLLOW_UP_CHECK_LOG: log,
+      MESH_JOB_DIR: job, ...(onFleet ? {} : { MESH_CONVERSATION_FILE: conversationPath }), FOLLOW_UP_CHECK_LOG: log,
     };
     const r = spawnSync(node, ["--import", pathToFileURL(guard).href, ...argv], { cwd: job, env, encoding: "utf8", timeout: seconds * 1000, maxBuffer: 32 * 1024 * 1024 });
     const calls = readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
@@ -272,7 +316,7 @@ export function checkPackage(dir, { node = process.execPath, seconds = RUN_SECON
     let reply = stdout;
     if (String(run.reply ?? "").startsWith("json:")) { try { const v = JSON.parse(stdout)[run.reply.slice(5)]; reply = v == null ? "" : String(v); } catch { /* the words as printed */ } }
     const reached = calls.some((c) => has(c.body)) || has(stdout) || deliveredText(job).some(has);
-    if (reached) return { name, offering: offering.id, kind: "ran", passed: true, why: "the earlier request reached its work", calls: calls.length };
+    if (reached) return { passed: true, calls: calls.length };
     const did = r.error?.code === "ETIMEDOUT"
       ? `did not finish in ${seconds} seconds`
       : calls.length
@@ -280,7 +324,7 @@ export function checkPackage(dir, { node = process.execPath, seconds = RUN_SECON
         : r.status !== 0
           ? `stopped (exit ${r.status}): ${clip(String(r.stderr ?? "").trim().split("\n").at(-1) || reply)}`
           : `answered "${clip(reply)}" without the earlier request or output`;
-    return { name, offering: offering.id, kind: "ran", passed: false, why: `asked "${FOLLOW_UP}" after answering "${clip(request, 80)}", it ${did}`, calls: calls.length };
+    return { passed: false, why: `asked "${FOLLOW_UP}" after answering "${clip(request, 80)}", it ${did}`, calls: calls.length };
   } finally {
     rmSync(at, { recursive: true, force: true });
   }

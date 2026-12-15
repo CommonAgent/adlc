@@ -13,10 +13,15 @@
 //   room-conversation.md   every word said in the room, oldest first (a file)
 //   conversation.json      the agent's own earlier exchanges there: each
 //                          request said to it and each answer it gave, with
-//                          the files it delivered; the host puts it at
+//                          the files it delivered. Two hosts hand it two
+//                          ways: the container runner puts it at
 //                          MESH_JOB_DIR/conversation.json, and the files the
 //                          turns carried under conversation/, each with its
-//                          path written into its turn
+//                          path written into its turn; a fleet adapter saves
+//                          it among the message's files, with the files its
+//                          turns carried beside it, each under the last 8
+//                          characters of its ref and a dash, and the turns
+//                          name refs (conversationIn reads both)
 //   run-context.json       a process step's context (a file), when the
 //                          message is a step of a process run; one that
 //                          comes with the room's conversation is a file on
@@ -55,7 +60,7 @@
 // plugin.json's build entry, because a package carries its own scripts and the
 // host packs only the package's folder. A test in each repository that uses it
 // holds every copy to the master, and the ADLC kit carries it as
-// .adlc/follow-up/follow-up.mjs for a new build to copy.
+// .adlc/follow-up.mjs for a new build to copy.
 //
 // Pure: nothing here reaches a network or a model; readTurnContext reads files.
 //
@@ -306,12 +311,21 @@ export function withChange(last, text) {
 
 // ── the turn context ───────────────────────────────────────────────────────
 
+/** The name a file was sent with, from the name a host saved it under. A
+ *  fleet adapter saves what a message brings as "<the last 8 characters of
+ *  its ref>-<its name>" (mesh-adapter receiveFiles); this reads it back by
+ *  the rule Brief coach and Media Maker use (namedFiles). */
+export function sentName(saved) {
+  const raw = basename(String(saved ?? ""));
+  return raw.length > 9 && raw[8] === "-" ? raw.slice(9) : raw;
+}
+
 /** A file as the command line names it ("path::media/type"), or as a turn
- *  carries it, as {path, name, media_type}. */
+ *  carries it, as {path, name, media_type}: the name it was sent with. */
 export function fileOf(f) {
-  if (f && typeof f === "object") return { path: f.path ?? null, name: f.name ?? (f.path ? basename(String(f.path)) : ""), media_type: f.media_type ?? null };
+  if (f && typeof f === "object") return { path: f.path ?? null, name: f.name ?? (f.path ? sentName(f.path) : ""), media_type: f.media_type ?? null };
   const [path, media_type] = String(f ?? "").split("::");
-  return { path, name: basename(path), media_type: media_type || null };
+  return { path, name: sentName(path), media_type: media_type || null };
 }
 
 const SAID = /^\*\*(.+?)\*\*(?: \(([^)]*)\))?:$/;
@@ -343,6 +357,41 @@ export function readRoomConversation(text) {
 }
 
 const readJson = (path) => { try { return JSON.parse(readFileSync(path, "utf8").replace(/^﻿/, "")); } catch { return null; } };
+
+/**
+ * conversation.json as the host handed it, each file its turns carried with
+ * the path it is at (null where it did not come), or null when there is none.
+ * The container runner puts it at MESH_JOB_DIR/conversation.json with every
+ * path written in. A fleet adapter saves it among the message's files, and
+ * each file a turn carried beside it under the last 8 characters of its ref
+ * and a dash, so a turn's file is found by its ref.
+ */
+export function conversationIn({ jobDir = "", files = [] } = {}) {
+  const given = (files ?? []).map(fileOf).filter((f) => f.path && existsSync(f.path));
+  const path = [jobDir ? join(jobDir, CONVERSATION_FILE) : null, given.find((f) => f.name === CONVERSATION_FILE)?.path ?? null].find((p) => p && existsSync(p));
+  const conv = path ? readJson(path) : null;
+  if (conv?.format !== CONVERSATION_FORMAT || !Array.isArray(conv.turns)) return null;
+  const byRef = (ref) => {
+    if (typeof ref !== "string" || ref.length < 8) return null;
+    const saved = `${ref.slice(-8)}-`;
+    return given.find((g) => basename(String(g.path)).startsWith(saved))?.path ?? null;
+  };
+  const placed = (f) => (f?.path && existsSync(f.path) ? f : { ...f, path: byRef(f?.ref) });
+  return { ...conv, turns: conv.turns.map((t) => (t && Array.isArray(t.files) ? { ...t, files: t.files.map(placed) } : t)) };
+}
+
+/**
+ * The files that came with the message itself, each as it was given: `files`
+ * without conversation.json and the files its turns carried. A fleet adapter
+ * saves those among the message's files, where an agent would take its own
+ * earlier output for one the person sent; the container runner takes them
+ * out before the agent runs, so there this drops only a conversation.json.
+ */
+export function messageFiles({ jobDir = "", files = [] } = {}) {
+  const conv = conversationIn({ jobDir, files });
+  const carried = new Set((conv?.turns ?? []).flatMap((t) => (Array.isArray(t?.files) ? t.files : []).map((f) => f?.path).filter(Boolean)));
+  return (files ?? []).filter((f) => { const g = fileOf(f); return g.name !== CONVERSATION_FILE && !carried.has(g.path); });
+}
 const sameName = (a, b) => String(a ?? "").replace(/\s+\(who asked\)$/, "").trim().toLowerCase() === String(b ?? "").trim().toLowerCase();
 
 /** The exchanges in conversation.json's turns: the requester's words since
@@ -406,8 +455,11 @@ export function lastOutput(exchanges, words = DEFAULT_WORDS) {
  *   run        run-context.json, or null; `process` when there is one and no room conversation
  *   exchanges  the agent's own, oldest first: {asked: [{text, by, at}], answer: {text, files, at}}
  *   last       the last output and the requests behind it (lastOutput), or null
- * `jobDir` is MESH_JOB_DIR, where the host puts conversation.json; `files` the
- * files that came with the message ("path::type", or {path, name, media_type});
+ *   files      the files that came with the message itself (messageFiles):
+ *              read these, not `files`, for what the person sent
+ * `jobDir` is MESH_JOB_DIR, where the container runner puts conversation.json;
+ * `files` the files that came with the message ("path::type", or {path, name,
+ * media_type}), where a fleet adapter puts it (conversationIn);
  * `me` the agent's name as the room names it, used only when there is no
  * conversation.json; `words` the agent's vocabulary (wordsFor).
  */
@@ -415,13 +467,11 @@ export function readTurnContext({ jobDir = "", files = [], me = "", words = DEFA
   const given = (files ?? []).map(fileOf).filter((f) => f.path);
   const roomFile = given.find((f) => f.name === ROOM_CONVERSATION);
   const room = roomFile && existsSync(roomFile.path) ? readRoomConversation(readFileSync(roomFile.path, "utf8")) : null;
-  const convPath = [jobDir ? join(jobDir, CONVERSATION_FILE) : null, given.find((f) => f.name === CONVERSATION_FILE)?.path ?? null].find((p) => p && existsSync(p));
-  const conv = convPath ? readJson(convPath) : null;
-  const turns = conv?.format === CONVERSATION_FORMAT && Array.isArray(conv.turns) ? conv.turns : [];
+  const turns = conversationIn({ jobDir, files })?.turns ?? [];
   const runFile = given.find((f) => f.name === RUN_CONTEXT);
   const run = runFile && existsSync(runFile.path) ? readJson(runFile.path) : null;
   const exchanges = turns.length ? exchangesOfTurns(turns) : exchangesOfRoom(room, me);
-  return { room, turns, run, process: !!run && !room, exchanges, last: lastOutput(exchanges, words) };
+  return { room, turns, run, process: !!run && !room, exchanges, last: lastOutput(exchanges, words), files: messageFiles({ jobDir, files }) };
 }
 
 // ── what to say when there is no work to do ────────────────────────────────

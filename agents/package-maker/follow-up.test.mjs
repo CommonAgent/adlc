@@ -10,7 +10,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  DEFAULT_WORDS, KINDS, asksNew, chatReply, classify, fileOf, followUpKind, isStatusQuestion, itemOf, lastOutput, plainQuestion,
+  DEFAULT_WORDS, KINDS, asksNew, chatReply, classify, fileOf, followUpKind, isStatusQuestion, itemOf, lastOutput, messageFiles, plainQuestion,
   pointsAt, readRoomConversation, readTurnContext, withChange, wordsFor,
 } from "./shared/follow-up.mjs";
 
@@ -124,6 +124,38 @@ test("the turn context in a room: the exchanges, and the last output with the re
     assert.equal(ctx.last.output.files[0].path, v2);
     assert.equal(ctx.exchanges[0].answer.files[0].path, null, "a file that did not come has no path");
     assert.equal(classify("shorter", { last: ctx.last }).kind, "change");
+  } finally { j.close(); }
+});
+
+test("a fleet adapter's turn context: conversation.json and its turns' files among the message's files, each under its ref's tail", () => {
+  const j = job();
+  try {
+    // mesh-adapter receiveFiles saves each file as "<last 8 of its ref>-<name>".
+    const at = (ref, name) => join(j.root, `${ref.slice(-8)}-${name}`);
+    const v2 = at("art_0000000000brief0002", "brief.md");
+    writeFileSync(v2, "# Brief v2");
+    const conv = at("art_00000000conversat", "conversation.json");
+    writeFileSync(conv, JSON.stringify({ format: "agentmesh-conversation-v1", context_id: null, turns: [
+      { from: "requester", by: "Jun Park", text: "A one-page brief for the spring launch", files: [] },
+      { from: "agent", text: "Here is the brief.", files: [{ name: "brief.md", media_type: "text/markdown", ref: "art_0000000000brief0001" }] },
+      { from: "requester", by: "Jun Park", text: "less formal", files: [] },
+      { from: "agent", text: "Changed.", files: [{ name: "brief.md", media_type: "text/markdown", ref: "art_0000000000brief0002" }] },
+    ] }));
+    const room = at("art_000000000roomconv", "room-conversation.md");
+    writeFileSync(room, "# The conversation in \"Launch\"\n\nWork room: room-1\n\n**Jun Park (who asked)** (2026-12-15T10:00:00Z):\n> A one-page brief for the spring launch\n");
+    const ctx = readTurnContext({ jobDir: j.dir, files: [`${room}::text/markdown`, `${conv}::application/json`, `${v2}::text/markdown`] });
+    assert.equal(ctx.room?.room, "room-1", "the room's conversation is found under its saved name");
+    assert.equal(ctx.exchanges.length, 2);
+    assert.deepEqual(ctx.last.asked, ["A one-page brief for the spring launch", "less formal"]);
+    assert.equal(ctx.last.output.files[0].path, v2, "the newest file is found by its ref");
+    assert.equal(ctx.exchanges[0].answer.files[0].path, null, "a file that did not come has no path");
+    assert.equal(fileOf(`${conv}::application/json`).name, "conversation.json");
+    assert.equal(fileOf("/in/notes.md").name, "notes.md");
+    const sent = join(j.root, "logo.png");
+    writeFileSync(sent, "png");
+    const given = [`${room}::text/markdown`, `${conv}::application/json`, `${v2}::text/markdown`, `${sent}::image/png`];
+    assert.deepEqual(messageFiles({ jobDir: j.dir, files: given }), [`${room}::text/markdown`, `${sent}::image/png`], "the conversation and its turns' files are not what the person sent");
+    assert.deepEqual(readTurnContext({ jobDir: j.dir, files: given }).files, messageFiles({ jobDir: j.dir, files: given }));
   } finally { j.close(); }
 });
 

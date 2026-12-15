@@ -41,7 +41,18 @@ test("an agent that reads only the newest message fails, and one on the shared m
   assert.equal(bad.passed, false);
   assert.match(bad.why, new RegExp(`^asked "${FOLLOW_UP}" after answering "Lantern festivals \\(for the ${MARK} team\\)", it made 1 call out, and none carried the earlier request`));
   assert.equal(good.passed, true);
-  assert.equal(good.calls, 1);
+  assert.equal(good.calls, 2, "one call on each host's layout");
+});
+
+test("an agent that reads the turn context only in the job folder fails where a fleet adapter hands it among the files", () => {
+  const s = sampleAgents();
+  try {
+    const script = join(s.follows, "scripts", "find.mjs");
+    writeFileSync(script, readFileSync(script, "utf8").replace("readTurnContext({ jobDir: at(\"--job\"), files,", "readTurnContext({ jobDir: at(\"--job\"), files: [],"));
+    const r = checkPackage(s.follows);
+    assert.equal(r.passed, false);
+    assert.match(r.why, new RegExp(`^where the turn context comes among the message's files \\(a fleet adapter's way\\), asked "${FOLLOW_UP}" after answering "Lantern festivals`));
+  } finally { rmSync(s.root, { recursive: true, force: true }); }
 });
 
 test("a harness's offering and a process step's are not run; an offering may say it takes none only with why", () => {
