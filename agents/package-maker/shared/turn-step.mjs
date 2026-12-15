@@ -38,8 +38,9 @@
 //
 // NO CALL: a process step (a run context and no room conversation) and a
 // one-off message with nothing before it are worked exactly as before
-// (`do: "as-before"`): a step's brief is its request, and a step never asks
-// its runner a question.
+// (`do: "as-before"`): a step's brief is its request. A step run in a room is
+// decided like any message there, but never asks its runner a question
+// unless the agent allows it (allowAsk).
 //
 // Pure: nothing here reaches a network. The agent hands in `ask`, its own
 // model through its own model path (model-caller.mjs's askJson or callModel,
@@ -118,17 +119,21 @@ export function conversationIn({ jobDir = "", files = [] } = {}) {
   return { ...conv, turns: conv.turns.map((t) => (t && Array.isArray(t.files) ? { ...t, files: t.files.map(placed) } : t)) };
 }
 
+/** Whether a file is a process step's run context: named for it, or of its media type. */
+const isRunContext = (g) => /run-context\+json/i.test(g.media_type ?? "") || (/run-context/i.test(g.name) && /\.json$/i.test(g.name));
+
 /**
  * What a turn comes with:
  *   text      the new message
  *   room      room-conversation.md's text, or "" outside a room
  *   turns     conversation.json's turns (a continuing turn outside a room), or []
- *   run       run-context.json, or null
+ *   run       the run context (run-context.json, or a file of its media type), or null
  *   process   a process step: a run context and no room conversation
  *   before    anything came before this message (a room, or earlier turns)
  *   files     the files the person sent: never the room's conversation, the
- *             conversation, or a file its turns carried (a fleet adapter saves
- *             those among the message's files), each as it was given
+ *             run context, the conversation, or a file its turns carried (a
+ *             fleet adapter saves those among the message's files), each as
+ *             it was given
  */
 export function readTurn({ jobDir = "", files = [], text = "" } = {}) {
   const given = (files ?? []).map((f) => ({ f, g: fileOf(f) }));
@@ -136,10 +141,10 @@ export function readTurn({ jobDir = "", files = [], text = "" } = {}) {
   const room = roomFile ? readText(roomFile.g.path) : "";
   const conv = conversationIn({ jobDir, files });
   const turns = conv?.turns ?? [];
-  const runFile = given.find((x) => x.g.name === RUN_CONTEXT && x.g.path && existsSync(x.g.path));
+  const runFile = given.find((x) => isRunContext(x.g) && x.g.path && existsSync(x.g.path));
   const run = runFile ? readJson(runFile.g.path) : null;
   const carried = new Set(turns.flatMap((t) => (Array.isArray(t?.files) ? t.files : []).map((f) => f?.path).filter(Boolean)));
-  const own = given.filter((x) => x !== roomFile && x.g.name !== CONVERSATION_FILE && !carried.has(x.g.path)).map((x) => x.f);
+  const own = given.filter((x) => x !== roomFile && x !== runFile && x.g.name !== CONVERSATION_FILE && !carried.has(x.g.path)).map((x) => x.f);
   return { text: String(text ?? "").trim(), room, turns, run, process: !!run && !room, before: !!room || turns.length > 0, files: own };
 }
 
@@ -280,9 +285,10 @@ export function unclearLine(noun = "") {
  * Every decision but "as-before" carries `tries` (calls made) and `problems`
  * (why an answer was not used). `ask(prompt)` is the agent's model: it
  * answers the model's text, or {text}. `noun` names what the agent makes, for
- * the unclear line.
+ * the unclear line. A turn with a run context (a step of a process) may not
+ * ask its runner a question unless `allowAsk` says it may.
  */
-export async function decideTurn({ turn, me = {}, skills = [], earlier = [], see = [], ask, allowAsk = true, noun = "", tries = TRIES }) {
+export async function decideTurn({ turn, me = {}, skills = [], earlier = [], see = [], ask, allowAsk = !turn.run, noun = "", tries = TRIES }) {
   if (turn.process || !turn.before) return { do: "as-before" };
   const prompt = promptFor({ turn, me, skills, earlier, see, allowAsk });
   const problems = [];

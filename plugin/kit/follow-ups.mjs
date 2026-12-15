@@ -129,7 +129,10 @@ export function declaredEnv(requirements) {
 // What runs before the agent's own code: every fetch recorded and answered,
 // node's http and https refused. A call carrying the turn step's format is
 // answered with the check's decision (FOLLOW_UP_CHECK_TURN: {seen, unseen}),
-// every other with "OK"; each answer reads as a model's in every protocol.
+// every other with "OK"; each answer reads as a model's in every protocol. An
+// empty request (no contents, no messages), which an agent sends to see that a
+// model is there at no cost, is refused as a provider refuses it, and is not
+// work.
 const GUARD = `import { appendFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 const LOG = process.env.FOLLOW_UP_CHECK_LOG;
@@ -154,7 +157,11 @@ globalThis.fetch = async (input, init = {}) => {
   const url = typeof input === "string" ? input : input?.url ?? String(input);
   let body = "";
   try { body = await bodyText(init.body ?? (typeof input?.text === "function" ? await input.clone().text() : null)); } catch {}
-  appendFileSync(LOG, JSON.stringify({ url, body }) + "\\n");
+  let parsed = null;
+  try { parsed = JSON.parse(body); } catch {}
+  const empty = !!parsed && ((Array.isArray(parsed.contents) && !parsed.contents.length) || (Array.isArray(parsed.messages) && !parsed.messages.length));
+  appendFileSync(LOG, JSON.stringify({ url, body, ...(empty ? { probe: true } : {}) }) + "\\n");
+  if (empty) return new Response(JSON.stringify({ error: { code: 400, message: "At least one contents field is required; messages: at least one message is required.", status: "INVALID_ARGUMENT" } }), { status: 400, headers: { "content-type": "application/json" } });
   const turn = TURN && body.includes(${JSON.stringify(TURN_FORMAT)});
   const text = turn ? JSON.stringify(body.toLowerCase().includes(${JSON.stringify(MARK.toLowerCase())}) ? TURN.seen : TURN.unseen) : "OK";
   return new Response(answer(text), { status: 200, headers: { "content-type": "application/json" } });
@@ -293,7 +300,7 @@ function turnOn(host, which, { dir, name, offering, run, requirements, request, 
     };
     const r = spawnSync(node, ["--import", pathToFileURL(guard).href, ...argv], { cwd: job, env, encoding: "utf8", timeout: seconds * 1000, maxBuffer: 32 * 1024 * 1024 });
     const calls = readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
-    const work_ = calls.filter((c) => !isTurnCall(c));
+    const work_ = calls.filter((c) => !isTurnCall(c) && !c.probe);
     const stdout = String(r.stdout ?? "");
     let reply = stdout;
     if (String(run.reply ?? "").startsWith("json:")) { try { const v = JSON.parse(stdout)[run.reply.slice(5)]; reply = v == null ? "" : String(v); } catch { /* the words as printed */ } }

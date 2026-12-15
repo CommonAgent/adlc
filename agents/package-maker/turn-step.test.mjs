@@ -93,6 +93,16 @@ test("a process step and a one-off message with nothing before it make no call; 
     assert.equal(once.before, false);
     assert.deepEqual(await decideTurn({ turn: once, skills: SKILLS, ask: never }), { do: "as-before" });
     assert.doesNotMatch(promptFor({ turn: inRoom(j, "x"), skills: SKILLS, allowAsk: false }), /"do":"ask"/);
+    // A step run in a room is decided, but may not ask its runner; its run context is never the person's file.
+    const room = join(j.root, "room-conversation.md");
+    writeFileSync(room, ROOM);
+    const named = join(j.root, "abcd1234-step-run-context.json");
+    writeFileSync(named, JSON.stringify({ "run-context": "v2" }));
+    const inStep = readTurn({ jobDir: j.dir, files: [`${room}::text/markdown`, `${named}::application/vnd.agentmesh.run-context+json`], text: "x" });
+    assert.deepEqual([inStep.process, inStep.before, inStep.files], [false, true, []]);
+    const asks = answers({ do: "ask", question: "Which?" }, { do: "answer", text: "Done." });
+    assert.deepEqual(await decideTurn({ turn: inStep, skills: SKILLS, ask: asks.ask }), { do: "answer", text: "Done.", tries: 2, problems: ["the model asked a question where none may be asked"] });
+    assert.doesNotMatch(asks.asked[0], /"do":"ask"/);
     assert.deepEqual(checkDecision({ do: "ask", question: "Which?" }, SKILLS, { allowAsk: false }), { ok: false, why: "the model asked a question where none may be asked" });
   } finally { j.close(); }
 });
