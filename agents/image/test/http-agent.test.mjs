@@ -178,7 +178,7 @@ test("a message's files go to the agent under the named field and are said in th
   assert.match(r.reply, /did not reach the agent: lost\.png \(too large\)/);
 });
 
-test("an agent that takes no files is asked with the words, and the reply says the file was not read", async () => {
+test("an agent that takes no files is asked with the words, told the file came, and the reply says it was not opened", async () => {
   const j = await job({ answers: { attach: undefined } });
   const f = join(j.root, "photo.png");
   writeFileSync(f, "png");
@@ -187,9 +187,9 @@ test("an agent that takes no files is asked with the words, and the reply says t
   j.remember();
   assert.equal(r.status, "answered");
   assert.ok(!j.events().some((e) => e.event === "attach"));
-  assert.equal(j.events().find((e) => e.event === "ask").text, "make the sign text red");
-  assert.match(r.reply, /\n\nThis agent takes no files, so it did not read photo\.png\.$/);
-  assert.doesNotMatch(r.reply, /nothing was sent|Send the request again/);
+  assert.equal(j.events().find((e) => e.event === "ask").text, "photo.png came with this message and cannot be opened here; the person sees it. Work from its name and the words below.\n\nmake the sign text red");
+  assert.match(r.reply, /\n\nphoto\.png could not be opened here, so this answer works from the words\.$/);
+  assert.doesNotMatch(r.reply, /takes no files|nothing was sent|Send the request again/);
 });
 
 test("files and no words, to an agent that takes no files, are answered plainly and nothing is asked", async () => {
@@ -201,7 +201,7 @@ test("files and no words, to an agent that takes no files, are answered plainly 
   j.remember();
   assert.equal(r.status, "no answer");
   assert.equal(exitCodeOf(r.status), 3);
-  assert.match(r.reply, /This agent takes no files and the message has no words, so there was nothing to ask it: photo\.png was not read\. Say in words what you want\./);
+  assert.match(r.reply, /photo\.png was sent with no words, and it could not be opened here, so there was nothing to ask\. Say in words what you want\./);
   assert.ok(!j.events().some((e) => e.event === "ask"));
   assert.equal(JSON.parse(read(join(j.jobDir, "outcome.json"))).status, "no answer");
 });
