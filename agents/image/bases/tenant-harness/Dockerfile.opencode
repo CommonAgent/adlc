@@ -14,6 +14,13 @@
 # Inspect's commit under /opt/agent/plugin, and the mcp.json the platform wrote.
 FROM node:22-bookworm-slim
 
+# pdftotext (poppler-utils): harness-serve takes the text out of a PDF too large
+# to hand the model whole, so the work reads it (the files a message carries).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends poppler-utils \
+ && rm -rf /var/lib/apt/lists/* \
+ && pdftotext -v
+
 ARG OPENCODE_VERSION=1.18.30
 RUN npm install -g opencode-ai@${OPENCODE_VERSION} --no-audit --no-fund --loglevel=error
 

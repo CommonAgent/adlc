@@ -175,6 +175,23 @@ export function finalWords(messages) {
 //   startLive(env, { log, network }) -> { open() -> session, stop(), harness, startedMs }
 //   session.send(prompt, { timeoutMs }) -> { ok, text, errors, steps, tools, firstStepMs }
 
+/** A turn's content in the Messages shape: the prompt's words, and the
+ *  pictures and PDFs harness-serve attached to it (prompt.files: name,
+ *  media_type, data in base64) as image and document blocks, so the model
+ *  sees them in the turn itself. A prompt of words alone stays a string. */
+export function contentOf(prompt) {
+  if (typeof prompt === "string") return prompt;
+  const files = Array.isArray(prompt?.files) ? prompt.files : [];
+  const text = String(prompt?.text ?? "");
+  if (!files.length) return text;
+  return [
+    { type: "text", text },
+    ...files.map((f) => (f.media_type === "application/pdf"
+      ? { type: "document", source: { type: "base64", media_type: "application/pdf", data: f.data }, title: String(f.name ?? "").slice(0, 200) || undefined }
+      : { type: "image", source: { type: "base64", media_type: f.media_type, data: f.data } })),
+  ];
+}
+
 /** A prompt the SDK reads as a stream: each message pushed, until ended. */
 export function inputQueue() {
   const items = [];
@@ -232,7 +249,7 @@ export function liveSession(q, queue, { log = () => {} } = {}) {
     async send(prompt, { timeoutMs = 900_000 } = {}) {
       if (dead) return { ok: false, text: "", errors: [dead], steps: 0, tools: [], firstStepMs: null };
       const turn = new Promise((resolve) => { current = { resolve, seen: [], steps: 0, tools: [], sent: Date.now(), firstAt: null }; });
-      queue.push({ type: "user", message: { role: "user", content: prompt }, parent_tool_use_id: null, session_id: "" });
+      queue.push({ type: "user", message: { role: "user", content: contentOf(prompt) }, parent_tool_use_id: null, session_id: "" });
       let timer;
       const late = new Promise((resolve) => { timer = setTimeout(() => resolve(null), timeoutMs); });
       const r = await Promise.race([turn, late]);

@@ -37,8 +37,8 @@ images:
   - ${_REGISTRY}/harness-claude-agent-sdk:${_CLAUDE_AGENT_SDK_TAG}
 substitutions:
   _REGISTRY: us-east1-docker.pkg.dev/agentmesh-tenants-dev/tries
-  _OPENCODE_TAG: 1.18.30-11
-  _CLAUDE_AGENT_SDK_TAG: 0.3.323-11
+  _OPENCODE_TAG: 1.18.30-13
+  _CLAUDE_AGENT_SDK_TAG: 0.3.323-13
 options:
   requestedVerifyOption: VERIFIED
   logging: CLOUD_LOGGING_ONLY

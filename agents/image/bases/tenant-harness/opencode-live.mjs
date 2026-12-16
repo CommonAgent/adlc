@@ -74,6 +74,20 @@ export function modelOf(env) {
   return i > 0 ? { providerID: m.slice(0, i), modelID: m.slice(i + 1) } : null;
 }
 
+/** A turn's parts as opencode takes them: the prompt's words, and the
+ *  pictures and PDFs harness-serve attached to it (prompt.files: name,
+ *  media_type, data in base64) as file parts carrying their bytes, which
+ *  opencode hands the model as images and documents (the gateway model says
+ *  it reads both: opencode-config.mjs gatewayProvider). */
+export function partsOf(prompt) {
+  if (typeof prompt === "string") return [{ type: "text", text: prompt }];
+  const files = Array.isArray(prompt?.files) ? prompt.files : [];
+  return [
+    { type: "text", text: String(prompt?.text ?? "") },
+    ...files.map((f) => ({ type: "file", mime: f.media_type, filename: String(f.name ?? "file"), url: `data:${f.media_type};base64,${f.data}` })),
+  ];
+}
+
 /** The words of an opencode error, as it names them. */
 const errorWords = (e) => String(e?.data?.message ?? e?.message ?? e?.name ?? JSON.stringify(e ?? "an error with no words"));
 
@@ -211,7 +225,7 @@ export async function startLive(env, { log = (s) => process.stderr.write(`${s}\n
         const sent = Date.now();
         let r;
         try {
-          r = await call("POST", `/session/${id}/message`, { model, parts: [{ type: "text", text: prompt }] }, { signal: ac.signal });
+          r = await call("POST", `/session/${id}/message`, { model, parts: partsOf(prompt) }, { signal: ac.signal });
         } catch (e) {
           if (ac.signal.aborted) {
             await call("POST", `/session/${id}/abort`).catch(() => {});

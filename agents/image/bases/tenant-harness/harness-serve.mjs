@@ -11,10 +11,26 @@
 // delivered.
 //
 //   GET  /health            200 when it can take a message
+//   POST /attach            multipart/form-data, the files a message carries:
+//                           each saved in the harness's workspace under its own
+//                           name; answers {files: [where each was put]}
 //   POST /message {text, conversation?, session?}
 //                           one turn; answers {reply, files, timing}, and
 //                           needs_input: true when the turn ended with a question;
 //                           timing is where the turn's time went, in numbers only
+//
+// THE FILES A MESSAGE CARRIES (since 2026-12-15). The adapter (http-agent.mjs,
+// answers.attach) posts a message's files to /attach first, then the words to
+// /message, naming where each file was put in the words' last line ("Attached
+// files: ..."). That line is taken off, and the turn is told about each file
+// in words: where it is, and how the work can read it. Pictures and PDFs go to
+// the model in the turn itself, as images and documents, up to SHOW_MAX_BYTES
+// for a live session; a larger PDF's text is taken out beside it; text is read
+// with the harness's own read tool; any other kind is named and said to be
+// unreadable here. Every file the agent was not given is said in one line
+// under its reply. Until then a person's own agent was told that a picture
+// it was sent "cannot be opened here" (2026-12-15, dev: a meme Media Maker
+// made, carried back into its owner's conversation).
 //
 // A LIVE HARNESS, ONE SESSION PER CONVERSATION (since 2026-12-14). This server
 // starts the harness once, when it starts (the agent woke), and keeps it for
@@ -55,11 +71,11 @@
 //     one is closed for a new one), and whatever the adapter gave the server:
 //     the model door (ANTHROPIC_BASE_URL) and, once the person connected
 //     something, the egress door as HTTPS_PROXY with the keys' settings.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
-import { join, relative } from "node:path";
+import { extname, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const ANSWER_FILE = "answer.md";
@@ -230,6 +246,204 @@ export function questionOf(jobDir, fs) {
 }
 // END CONVERSATION BLOCK
 
+// ── the files a message carries ──────────────────────────────────────────
+// Saved under the harness's workspace (AGENT_HOME, the harness's working
+// folder) in files/, each under its own name, a number put in front when the
+// name is taken, so a later file never overwrites an earlier one.
+export const FILES_DIR = "files";
+/** The most one /attach may carry: what the adapter hands at most (http-agent.mjs ATTACH_MAX_BYTES). */
+export const ATTACH_MAX_BYTES = 100 * 1024 * 1024;
+/** The most one file may be to be saved. The platform sends at most 8 MB a file (services job-files.ts JOB_FILE_MAX). */
+export const FILE_MAX_BYTES = 25 * 1024 * 1024;
+/**
+ * The most the pictures and PDFs in one live session may come to, to be put
+ * in front of the model whole (HARNESS_SHOW_MAX_BYTES overrides it). Every
+ * model call of a session carries every picture shown in it, base64 makes
+ * each a third larger, and one call through the tenant model door is at most
+ * 800,000 characters (TENANT_HARNESS_MAX_BODY_CHARS) and one mesh message
+ * 1 MiB: 400 KB shown leaves the rest of a call about 270,000 characters for
+ * the instructions, the tools and the conversation. A message whose pictures
+ * would take a session over it opens a new session (makeLive).
+ */
+export const SHOW_MAX_BYTES = 400 * 1024;
+const PICTURE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const BY_EXTENSION = {
+  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".pdf": "application/pdf",
+  ".txt": "text/plain", ".md": "text/markdown", ".markdown": "text/markdown", ".csv": "text/csv", ".tsv": "text/tab-separated-values",
+  ".json": "application/json", ".jsonl": "application/jsonl", ".xml": "application/xml", ".yaml": "application/yaml", ".yml": "application/yaml",
+  ".html": "text/html", ".htm": "text/html", ".css": "text/css", ".js": "text/javascript", ".mjs": "text/javascript", ".ts": "text/plain",
+  ".py": "text/x-python", ".sh": "text/x-shellscript", ".sql": "text/plain", ".log": "text/plain", ".ini": "text/plain", ".toml": "text/plain",
+  ".svg": "image/svg+xml", ".ics": "text/calendar", ".vtt": "text/vtt", ".srt": "text/plain",
+};
+const TEXT_TYPES = /^(text\/.+|application\/(json|jsonl|x-ndjson|xml|yaml|x-yaml|javascript|sql|toml|csv)|image\/svg\+xml|application\/[a-z0-9.+-]+\+(json|xml))$/;
+
+/** A file's media type: what it was sent as, unless that says nothing, else its name's. */
+export function mediaTypeOf(name, said) {
+  const t = String(said ?? "").split(";")[0].trim().toLowerCase();
+  if (t && t !== "application/octet-stream" && /^[a-z]+\/[a-z0-9.+-]+$/.test(t)) return t;
+  return BY_EXTENSION[extname(String(name ?? "")).toLowerCase()] ?? "application/octet-stream";
+}
+
+/** How a file is read: a picture or a PDF the model reads itself, text the work reads with its read tool, or none. */
+export function kindOf(mediaType) {
+  if (PICTURE_TYPES.has(mediaType)) return "picture";
+  if (mediaType === "application/pdf") return "pdf";
+  if (TEXT_TYPES.test(mediaType)) return "text";
+  return "other";
+}
+
+/** The most the pictures and PDFs of one live session may come to (SHOW_MAX_BYTES). */
+export function showMaxOf(env) {
+  const n = Number(env?.HARNESS_SHOW_MAX_BYTES);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : SHOW_MAX_BYTES;
+}
+
+/** A size as a person says it. */
+export function sizeWords(bytes) {
+  if (bytes < 1024) return `${bytes} bytes`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1).replace(/\.0$/, "")} MB`;
+}
+
+/** A name a file may be saved under: its own, with only letters, digits, dot, dash and underscore. */
+export const savedName = (s) => String(s ?? "").replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._]+/, "").slice(0, 120) || "file";
+
+/**
+ * Save each file of one /attach in the workspace's files/ folder, under its
+ * own name (a number in front when the name is taken). `uploads` are
+ * { name, media_type, bytes }. Answers one record per upload, in order:
+ * { path, name, media_type, bytes, kind }, or { path, name, error } for one
+ * not saved (larger than FILE_MAX_BYTES), its path one that names it.
+ */
+export function saveFiles(home, uploads, fs = { existsSync, mkdirSync, writeFileSync }) {
+  const dir = join(home, FILES_DIR);
+  fs.mkdirSync(dir, { recursive: true });
+  const taken = new Set();
+  return uploads.map((u) => {
+    const own = savedName(u.name);
+    let file = own;
+    for (let i = 2; taken.has(file) || fs.existsSync(join(dir, file)); i++) file = `${i}-${own}`;
+    taken.add(file);
+    const path = join(dir, file);
+    const media_type = mediaTypeOf(u.name, u.media_type);
+    if (u.bytes.length > FILE_MAX_BYTES) return { path, name: String(u.name ?? file), media_type, bytes: u.bytes.length, error: "too large" };
+    fs.writeFileSync(path, u.bytes);
+    return { path, name: String(u.name ?? file), media_type, bytes: u.bytes.length, kind: kindOf(media_type) };
+  });
+}
+
+/** The files of one multipart/form-data body: every part that is a file, { name, media_type, bytes }. */
+export async function formFiles(body, contentType) {
+  const form = await new Response(body, { headers: { "content-type": String(contentType ?? "") } }).formData();
+  const out = [];
+  for (const [, v] of form.entries()) {
+    if (typeof v === "string") continue;
+    out.push({ name: v.name || "file", media_type: v.type || "", bytes: Buffer.from(await v.arrayBuffer()) });
+  }
+  return out;
+}
+
+/**
+ * The files a message's words name in their last line, as the adapter wrote
+ * it after /attach ("Attached file: <path>" or "Attached files: <path>, ..."),
+ * when every path named is one /attach saved and not yet used (`pending`, by
+ * path). Answers the words without that line and the files, taken off
+ * `pending`; the words as they are and no files otherwise.
+ */
+export function takeAttached(text, pending) {
+  const m = /(?:^|\n\n)Attached files?: ([^\n]+)$/.exec(String(text ?? ""));
+  if (!m) return { text, files: [] };
+  const paths = m[1].split(", ");
+  if (!paths.length || !paths.every((p) => pending.has(p))) return { text, files: [] };
+  const files = paths.map((p) => pending.get(p));
+  for (const p of paths) pending.delete(p);
+  return { text: text.slice(0, m.index).trim(), files };
+}
+
+/** A PDF's text, taken out beside it (<pdf>.txt) with poppler's pdftotext; the text file, or null. */
+export function pdfText(path, run = spawnSync) {
+  const out = `${path}.txt`;
+  try {
+    const r = run("pdftotext", ["-q", "-layout", path, out], { timeout: 60_000, stdio: "ignore" });
+    return r?.status === 0 && existsSync(out) && statSync(out).size > 0 ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What one turn does with the files its message carries: the words the work
+ * is told about them (`lines`, for the framed prompt), the pictures and PDFs
+ * put in front of the model (`shown`: name, media_type, data in base64, and
+ * their bytes together in `shownBytes`), and a line for the person about each
+ * file the agent was not given (`notes`). `attach`: whether the turn can carry
+ * pictures and PDFs itself (a live harness); run once, the work is told to
+ * open them with its read tool. `showMax`: the most they may come to.
+ */
+export function filesForTurn(files, { attach = true, showMax = SHOW_MAX_BYTES, read = (p) => readFileSync(p), textOf = pdfText, earlier = false } = {}) {
+  const lines = [];
+  const notes = [];
+  const shown = [];
+  let shownBytes = 0;
+  for (const f of files ?? []) {
+    const size = sizeWords(f.bytes ?? 0);
+    if (f.error) {
+      lines.push(`- ${f.name}: not saved, because it is ${size}, more than the ${sizeWords(FILE_MAX_BYTES)} one file may be here. Work from its name.`);
+      notes.push(`${f.name} is ${size}, more than the ${sizeWords(FILE_MAX_BYTES)} one file may be here, so it did not reach the agent.`);
+      continue;
+    }
+    if (f.kind === "picture" || f.kind === "pdf") {
+      const what = f.kind === "picture" ? "a picture" : "a PDF";
+      if (!attach) {
+        lines.push(`- ${f.path}, ${what} (${size}): open it with your read tool to ${f.kind === "picture" ? "see" : "read"} it.`);
+        continue;
+      }
+      if (shownBytes + f.bytes <= showMax) {
+        let data = null;
+        try { data = read(f.path).toString("base64"); } catch { /* gone: said below */ }
+        if (data) {
+          shown.push({ name: f.name, media_type: f.media_type, data });
+          shownBytes += f.bytes;
+          lines.push(`- ${f.path}, ${what} (${size}): attached to this message, so you can ${f.kind === "picture" ? "see" : "read"} it here.`);
+          continue;
+        }
+      }
+      if (f.kind === "pdf") {
+        const txt = textOf(f.path);
+        if (txt) {
+          lines.push(`- ${f.path}, a PDF (${size}): too large to attach whole, so its text was taken out into ${txt}. Read that with your read tool.`);
+          continue;
+        }
+      }
+      const verb = f.kind === "picture" ? "see" : "read";
+      lines.push(`- ${f.path}, ${what} (${size}): too large to give you here, so you cannot ${verb} it. Say so if it matters to the answer.`);
+      notes.push(f.bytes <= showMax
+        ? `${f.name} was not given to the agent: the pictures and PDFs of one message may come to ${sizeWords(showMax)} together, and the others took that.`
+        : `${f.name} is ${size}, more than the ${sizeWords(showMax)} ${what} may be for the agent to ${verb} it, so it did not ${verb} it.`);
+      continue;
+    }
+    if (f.kind === "text") {
+      lines.push(`- ${f.path}, text (${size}): read it with your read tool.`);
+      continue;
+    }
+    lines.push(`- ${f.path} (${size}): a kind of file you cannot open here. Work from its name and the words, and never ask for it again.`);
+    notes.push(`${f.name} could not be opened here, so this answer works from the words.`);
+  }
+  if (!lines.length) return { lines: [], shown, shownBytes, notes };
+  // The earlier turns' files, for a new session: what the conversation already
+  // carried. The person was told about any not given to the agent when it came.
+  if (earlier) return { lines: ["Files the earlier turns of this conversation carried, newest first (the turns above name them):", ...lines, ""], shown, shownBytes, notes: [] };
+  return {
+    lines: [
+      `Files sent with this message, saved in your workspace under their own names:`,
+      ...lines,
+      "These are the files the message means: use them, and never ask for them to be sent or described again.",
+      "",
+    ],
+    shown, shownBytes, notes,
+  };
+}
+
 /** The skills the plugin carries: each folder under skills/ with a SKILL.md,
  *  its name and the one line its front matter says it is for. */
 export function skillsOf(pkg, read = (f) => readFileSync(f, "utf8")) {
@@ -329,7 +543,7 @@ export function conversationInline(jobDir, conversation) {
  *  goes, and the person's words last. The same for every harness. A chat
  *  agent's (`chat`: its skills already in its instructions, the conversation
  *  inline when it fits) says so, and asks for the reply in words. */
-export function framedPrompt({ label, pkg, jobDir, text, skills, turns = 0, chat = null }) {
+export function framedPrompt({ label, pkg, jobDir, text, skills, turns = 0, chat = null, files = [] }) {
   const list = skills.length
     ? skills.map((s) => `- ${s.name}${s.description ? `: ${s.description}` : ""}`).join("\n")
     : "(none)";
@@ -360,10 +574,14 @@ export function framedPrompt({ label, pkg, jobDir, text, skills, turns = 0, chat
     ...conversationLines,
     answerLine,
     "",
+    ...files,
     chat ? "The person's new message:" : "The request:",
-    text,
+    wordsOrFiles(text, files),
   ].join("\n");
 }
+
+/** The message's words, or, for a message of files alone, that it is those. */
+const wordsOrFiles = (text, files) => (String(text ?? "").trim() || !files.length ? text : "(No words: only the files above.)");
 
 /** The files the work made for the person, relative to the job folder. */
 export function filesIn(jobDir) {
@@ -404,7 +622,7 @@ export function runHarness(bin, prompt, env, { timeoutMs, spawnImpl = spawn } = 
  *  holds the agent, its skills and every earlier turn, so it is told only
  *  where this message's job folder is, how to ask, where its answer goes, and
  *  the message. */
-export function nextTurnPrompt({ jobDir, text, chat = false }) {
+export function nextTurnPrompt({ jobDir, text, chat = false, files = [] }) {
   const answerLine = chat
     ? `When you are done, your reply to the person is the words you write last, after your last tool call: only your answer to their new message, in Markdown, as you would say it to them. Not the steps you took or what you checked, and nothing about your earlier replies. Write no answer file. Put any file you make for the person in ${join(jobDir, OUT_DIR)}.`
     : `When you are done, write your answer for the person to ${join(jobDir, ANSWER_FILE)}: the result itself, in Markdown, not a description of the steps you took. Put any file you make for the person in ${join(jobDir, OUT_DIR)}.`;
@@ -418,8 +636,9 @@ export function nextTurnPrompt({ jobDir, text, chat = false }) {
     ...conversationWords(jobDir, 0),
     answerLine,
     "",
+    ...files,
     chat ? "The person's new message:" : "The request:",
-    text,
+    wordsOrFiles(text, files),
   ].join("\n");
 }
 
@@ -484,7 +703,8 @@ export async function networkUp({ file = NETWORK_FILE, waitMs = NETWORK_WAIT_MS,
  * The live harness and its sessions, made once per process and kept for as
  * long as it runs. `start` is the module's startLive. Each conversation, by
  * its key, has at most one session; `seen` is how many turns of the
- * conversation the session has followed.
+ * conversation the session has followed, `shown` the bytes of the pictures
+ * and PDFs put in front of its model, which every later call carries again.
  */
 export function makeLive({ env, start, max = Number(env.HARNESS_LIVE_SESSIONS) || 4, log = (m) => say("INFO", m), network = null }) {
   const p = places(env);
@@ -503,6 +723,7 @@ export function makeLive({ env, start, max = Number(env.HARNESS_LIVE_SESSIONS) |
   });
   const ready = Promise.resolve().then(() => start(liveEnv, { log, network: net }));
   const conversations = new Map();
+  const showMax = showMaxOf(env);
   ready.then((h) => { stats.harness = h.harness; stats.startedMs = Date.now() - began; stats.warm = h.warm ?? null; log(`the live harness (${h.harness}) started in ${stats.startedMs} ms`); },
     (e) => { stats.failed = String(e?.message ?? e); log(`the live harness could not be started, so each message runs the harness once: ${stats.failed}`); });
   const evict = () => {
@@ -519,16 +740,18 @@ export function makeLive({ env, start, max = Number(env.HARNESS_LIVE_SESSIONS) |
     /**
      * One turn in the live harness: into the conversation's session when it
      * has followed every earlier turn, else into a new one given `seed` (the
-     * whole framed prompt). Resolves the harness's outcome, with `continued`
-     * saying which.
+     * whole framed prompt). A message whose pictures and PDFs (`shown`, in
+     * bytes) would take its session over SHOW_MAX_BYTES goes into a new one too.
+     * `seedShown`: those of the seed, which also carries the earlier turns'.
+     * Resolves the harness's outcome, with `continued` saying which.
      */
-    async turn({ key, turns, seed, next, timeoutMs }) {
+    async turn({ key, turns, seed, next, timeoutMs, shown = 0, seedShown = shown }) {
       const h = await ready;
       if (h.alive && !h.alive()) throw new Error("the live harness stopped");
       const had = key ? conversations.get(key) : null;
       if (had?.busy) await had.busy.catch(() => {});
       const c = key ? conversations.get(key) : null;
-      const continued = !!c && turns > 0 && c.seen === turns;
+      const continued = !!c && turns > 0 && c.seen === turns && c.shown + shown <= showMax;
       let session = continued ? c.session : null;
       let openMs = 0;
       if (!continued) {
@@ -539,7 +762,7 @@ export function makeLive({ env, start, max = Number(env.HARNESS_LIVE_SESSIONS) |
         openMs = Date.now() - opening;
         stats.sessions += 1;
       }
-      const entry = key ? { session, seen: turns, used: Date.now(), busy: null } : null;
+      const entry = key ? { session, seen: turns, used: Date.now(), busy: null, shown: continued ? c.shown + shown : seedShown } : null;
       if (entry) conversations.set(key, entry);
       const run = session.send(continued ? next : seed, { timeoutMs });
       if (entry) entry.busy = run;
@@ -572,8 +795,9 @@ export function liveHarness(env = process.env) {
 }
 
 /** One message: a job folder, a turn in the live harness (or the harness run
- *  once), the delivery. `key` names the conversation (the body's session). */
-export async function answerOne(text, env = process.env, { run = runHarness, now = Date.now, conversation = null, key = null, live = liveHarness(env) } = {}) {
+ *  once), the delivery. `key` names the conversation (the body's session);
+ *  `files` are the files the message carries, as /attach saved them (saveFiles). */
+export async function answerOne(text, env = process.env, { run = runHarness, now = Date.now, conversation = null, key = null, live = liveHarness(env), files = [], pdfToText = pdfText } = {}) {
   const pkg = env.AGENT_PACKAGE || "/opt/agent/plugin";
   const bin = env.AGENT_HARNESS_BIN || "";
   if (!bin || !existsSync(bin)) return { status: 500, body: { error: `the harness is not in this image (AGENT_HARNESS_BIN names ${bin || "nothing"})` } };
@@ -601,12 +825,21 @@ export async function answerOne(text, env = process.env, { run = runHarness, now
   let how = "";
   const h = live ? await live.ready.then(() => live, () => null) : null;
   let t = null;
+  let notes = [];
   if (h) {
     const chat = chatOf(isChat && !!skillsAsInstructions(pkg));
-    const seed = framedPrompt({ label: env.HARNESS_LABEL || "", pkg, jobDir, text, skills: skillsOf(pkg), turns, chat });
-    const next = nextTurnPrompt({ jobDir, text, chat: isChat });
+    // The pictures and PDFs go into the turn itself (the session's send takes { text, files }).
+    const ft = filesForTurn(files, { attach: true, showMax: showMaxOf(env), textOf: pdfToText });
+    // A new session is also given the earlier turns' pictures and PDFs, newest
+    // first, in what is left of the most: a picture an agent delivered into the
+    // conversation earlier is one the person may ask about now.
+    const eft = filesForTurn(earlierFiles(jobDir, turns), { attach: true, showMax: showMaxOf(env) - ft.shownBytes, textOf: pdfToText, earlier: true });
+    const withFiles = (words, shown) => (shown.length ? { text: words, files: shown } : words);
+    const seed = withFiles(framedPrompt({ label: env.HARNESS_LABEL || "", pkg, jobDir, text, skills: skillsOf(pkg), turns, chat, files: [...eft.lines, ...ft.lines] }), [...eft.shown, ...ft.shown]);
+    const next = withFiles(nextTurnPrompt({ jobDir, text, chat: isChat, files: ft.lines }), ft.shown);
+    notes = ft.notes;
     try {
-      t = await h.turn({ key: typeof key === "string" && key ? key : null, turns, seed, next, timeoutMs: (seconds - 15) * 1000 });
+      t = await h.turn({ key: typeof key === "string" && key ? key : null, turns, seed, next, timeoutMs: (seconds - 15) * 1000, shown: ft.shownBytes, seedShown: ft.shownBytes + eft.shownBytes });
     } catch (e) {
       // The live harness itself failed (it stopped, or made no session): this message runs the harness once.
       say("ERROR", `the live harness failed (${String(e?.message ?? e).slice(0, 500)}); this message runs the harness once`);
@@ -620,7 +853,11 @@ export async function answerOne(text, env = process.env, { run = runHarness, now
     // Run once: the instructions written on every turn (a few KiB).
     const instructionsFile = writeInstructions(env, p);
     const chat = chatOf(!!instructionsFile);
-    const prompt = framedPrompt({ label: env.HARNESS_LABEL || "", pkg, jobDir, text, skills: skillsOf(pkg), turns, chat });
+    // Run once, the prompt is words only: pictures and PDFs are opened with the harness's read tool.
+    const ft = filesForTurn(files, { attach: false, showMax: showMaxOf(env), textOf: pdfToText });
+    const eft = filesForTurn(earlierFiles(jobDir, turns), { attach: false, textOf: pdfToText, earlier: true });
+    notes = ft.notes;
+    const prompt = framedPrompt({ label: env.HARNESS_LABEL || "", pkg, jobDir, text, skills: skillsOf(pkg), turns, chat, files: [...eft.lines, ...ft.lines] });
     const childEnv = {
       ...harnessEnv(env, p, instructionsFile),
       MESH_JOB_DIR: jobDir, MESH_JOB_OUT: join(jobDir, OUT_DIR),
@@ -643,15 +880,38 @@ export async function answerOne(text, env = process.env, { run = runHarness, now
   // filed as an answer so far goes in front of the question, whole.
   const question = questionOf(jobDir, FS);
   if (question) {
-    return { status: 200, body: { reply: [filed, question].filter(Boolean).join("\n\n"), needs_input: true, files: filesIn(jobDir), timing } };
+    return { status: 200, body: { reply: withNotes([filed, question].filter(Boolean).join("\n\n"), notes), needs_input: true, files: filesIn(jobDir), timing } };
   }
   const reply = (filed || printed).slice(0, MAX_REPLY);
   if (r.code !== 0 && !filed) {
     say("ERROR", `the harness ended without an answer (exit ${r.code}): ${String(r.stderr).slice(-2000)}`);
     return { status: 502, body: { error: reply || `The harness stopped without an answer (exit ${r.code}).` } };
   }
-  return { status: 200, body: { reply: reply || "The work finished and wrote no answer.", files: filesIn(jobDir), timing } };
+  return { status: 200, body: { reply: withNotes(reply || "The work finished and wrote no answer.", notes), files: filesIn(jobDir), timing } };
 }
+
+/** The files the earlier turns of a conversation carried, as placeConversation
+ *  put them in the job folder, newest turn first, each as saveFiles records
+ *  it; none for a first message or a file that did not come. */
+export function earlierFiles(jobDir, turns) {
+  if (!turns) return [];
+  let doc;
+  try { doc = JSON.parse(readFileSync(join(jobDir, CONVERSATION_FILE), "utf8")); } catch { return []; }
+  const out = [];
+  for (const t of [...(doc?.turns ?? [])].reverse()) {
+    for (const f of t?.files ?? []) {
+      if (typeof f?.path !== "string" || !f.path) continue;
+      let bytes;
+      try { bytes = statSync(f.path).size; } catch { continue; }
+      const media_type = mediaTypeOf(f.name, f.media_type);
+      out.push({ path: f.path, name: String(f.name ?? "file"), media_type, bytes, kind: kindOf(media_type) });
+    }
+  }
+  return out;
+}
+
+/** A reply with a line under it for each file the agent was not given (filesForTurn). */
+export const withNotes = (reply, notes) => (notes?.length ? `${reply}\n\n${notes.join("\n")}` : reply);
 
 /** Where one turn's time went, in numbers only: the whole turn, how long it
  *  waited for its session (none: the session made ahead was ready) and for
@@ -672,10 +932,37 @@ export function serve(env = process.env) {
   let busy = 0;
   // The live harness starts now, as the agent wakes, not with the first message.
   const live = liveHarness(env);
+  // The files /attach saved that no message has named yet, by where each was put; a
+  // file no message names within an hour is let go of (it stays in the workspace).
+  const pending = new Map();
+  const home = places(env).home;
   const server = createServer((req, res) => {
     const send = (status, body) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
     if (req.method === "GET" && req.url === "/health") return send(200, { ok: true, busy, ...(live ? { live: { harness: live.stats.harness, started_ms: live.stats.startedMs, network_wait_ms: live.stats.networkMs, warm: live.stats.warm, failed: live.stats.failed, sessions: live.live() } } : {}) });
-    if (req.method !== "POST" || req.url !== "/message") return send(404, { error: "GET /health or POST /message" });
+    if (req.method === "POST" && req.url === "/attach") {
+      const chunks = [];
+      let size = 0;
+      let over = false;
+      // Over the most, the rest is read and let go of, so the answer can say so.
+      req.on("data", (d) => { size += d.length; if (size > ATTACH_MAX_BYTES) { over = true; chunks.length = 0; } else if (!over) chunks.push(d); });
+      req.on("end", async () => {
+        if (over) return send(413, { error: `The files come to more than the ${sizeWords(ATTACH_MAX_BYTES)} one message may hand this agent, so none was taken.` });
+        try {
+          const uploads = await formFiles(Buffer.concat(chunks), req.headers["content-type"]);
+          if (!uploads.length) return send(400, { error: "the body is multipart/form-data with at least one file" });
+          const saved = saveFiles(home, uploads);
+          const at = Date.now();
+          for (const [p, f] of pending) if (at - f.at > 3_600_000) pending.delete(p);
+          for (const f of saved) pending.set(f.path, { ...f, at });
+          say("INFO", `took ${saved.length} file${saved.length === 1 ? "" : "s"} (${saved.map((f) => `${f.kind ?? "not saved"}, ${sizeWords(f.bytes)}`).join("; ")})`);
+          send(200, { files: saved.map((f) => f.path) });
+        } catch (e) {
+          send(400, { error: `the files could not be read: ${e.message}` });
+        }
+      });
+      return;
+    }
+    if (req.method !== "POST" || req.url !== "/message") return send(404, { error: "GET /health, POST /attach or POST /message" });
     let raw = "";
     req.on("data", (d) => { raw += d; if (raw.length > MAX_BODY) req.destroy(); });
     req.on("end", async () => {
@@ -688,10 +975,13 @@ export function serve(env = process.env) {
         conversation = b.conversation ?? null;
         key = typeof b.session === "string" && b.session.trim() ? b.session.trim().slice(0, 512) : null;
       } catch { return send(400, { error: "the body is JSON with text" }); }
-      if (!text) return send(400, { error: "the message has no words" });
+      // The files /attach saved for this message, named in its last line.
+      const took = takeAttached(text, pending);
+      text = took.text;
+      if (!text && !took.files.length) return send(400, { error: "the message has no words" });
       busy += 1;
       try {
-        const a = await answerOne(text, env, { conversation, key, live });
+        const a = await answerOne(text, env, { conversation, key, live, files: took.files });
         send(a.status, a.body);
       } catch (e) {
         send(500, { error: `the harness could not be run: ${e.message}` });

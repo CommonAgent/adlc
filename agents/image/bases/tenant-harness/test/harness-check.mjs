@@ -14,8 +14,8 @@
 // so far, one the harness must answer with a question, one it answers in its
 // own words after a tool call, filing nothing, one as a chat agent
 // (HARNESS_CHAT=1: its skill in its starting instructions, the conversation in
-// the request, the answer in words), two messages of one conversation, and one
-// run once with no live harness. It checks the four parts:
+// the request, the answer in words), two messages of one conversation, one
+// carrying a picture and a PDF, and one run once with no live harness. It checks the four parts:
 //
 //   0. the live harness started;
 //   1. the package: the harness read the fixture's skill (the scripted model
@@ -31,8 +31,9 @@
 //      final words only, the text after its last tool call, never the working
 //      notes it wrote before that call; a conversation's second message goes
 //      into the session its first made (the session kept a word the second
-//      message's prompt does not carry) and starts no process; and run once,
-//      the harness still answers;
+//      message's prompt does not carry) and starts no process; a message's
+//      picture and PDF reach the model in the turn itself, as an image and a
+//      document; and run once, the harness still answers;
 //   3. the model only through the door: every model call reached the stand-in
 //      door, as POST /v1/messages or count_tokens (run it with no network,
 //      `docker run --network none`, and nothing else could have answered);
@@ -69,6 +70,13 @@ export const CHAT_MARK = "HARNESS-CHECK-CHAT";
 export const LIVE_MARK = "HARNESS-CHECK-LIVE";
 export const LIVE_WORD = "SESSION-KEPT-WORD-5c81";
 export const LIVE_ASK = "what was the word?";
+/** A message that carries a picture and a PDF (harness-serve.mjs, the files a
+ *  message carries): the model must be handed both in the turn itself. */
+export const FILES_MARK = "HARNESS-CHECK-FILES";
+export const PICTURE_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+export const PDF_TEXT = "%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n";
+/** What the stand-in door saw of that message. */
+export const seenFiles = { picture: false, pdf: false, told: false };
 /** What the stand-in door saw of the live conversation's second message. */
 export const seenLive = { asked: 0, carried: false, kept: false };
 
@@ -94,6 +102,15 @@ export function scriptedTurn(body) {
   // for it. The second's own message (the last the person sent) must not say
   // the word, so a reply holding it was kept by the session.
   const lastUser = textOf([...(body.messages ?? [])].reverse().find((m) => m.role === "user" && textOf(m.content).trim())?.content);
+  // A message with a picture and a PDF: both in the request as an image and a
+  // document, and the words naming where they were saved.
+  if (all.includes(FILES_MARK)) {
+    const blocks = (body.messages ?? []).flatMap((m) => (Array.isArray(m.content) ? m.content : []));
+    seenFiles.picture = seenFiles.picture || blocks.some((b) => b?.type === "image" && b.source?.data === PICTURE_B64);
+    seenFiles.pdf = seenFiles.pdf || blocks.some((b) => b?.type === "document" && b.source?.media_type === "application/pdf" && Buffer.from(String(b.source?.data ?? ""), "base64").toString("latin1") === PDF_TEXT);
+    seenFiles.told = seenFiles.told || /attached to this message, so you can see it here/.test(all);
+    return { text: `Picture ${seenFiles.picture ? "seen" : "not seen"}, PDF ${seenFiles.pdf ? "read" : "not read"}.` };
+  }
   if (all.includes(LIVE_MARK)) {
     if (!lastUser.includes(LIVE_ASK)) return { text: "Noted." };
     seenLive.asked += 1;
@@ -277,7 +294,7 @@ export async function check(env = process.env, { answer } = {}) {
   const start = async (e, o) => (await import(pathToFileURL(mod).href)).startLive(e, o);
   const plain = mod ? serve.makeLive({ env: runEnv, start }) : null;
   const chatLive = mod ? serve.makeLive({ env: chatEnv, start }) : null;
-  let a; let c; let q; let w; let h; let o; let l1; let l2; let watched = null; let t1 = 0; let t2 = 0;
+  let a; let c; let q; let w; let h; let o; let l1; let l2; let f; let watched = null; let t1 = 0; let t2 = 0;
   const conversation = { format: "agentmesh-conversation-v1", context_id: "harness-check", turns: [
     { from: "requester", text: `Remember this word for later: ${CONVERSATION_WORD}`, files: [] },
     { from: "agent", text: "I will remember it.", files: [] },
@@ -304,13 +321,19 @@ export async function check(env = process.env, { answer } = {}) {
     watched = await newProcessesDuring(() => answerOne(`${LIVE_MARK}: ${LIVE_ASK}`, chatEnv, { key, conversation: sofar, live: chatLive }));
     t2 = Date.now() - t;
     l2 = watched.result;
+    // A picture and a PDF, saved as /attach saves them, carried by one message.
+    const files = serve.saveFiles("/tmp/harness-check-chat/home", [
+      { name: "check.png", media_type: "image/png", bytes: Buffer.from(PICTURE_B64, "base64") },
+      { name: "check.pdf", media_type: "application/pdf", bytes: Buffer.from(PDF_TEXT, "latin1") },
+    ]);
+    f = await answerOne(`${FILES_MARK}: what are these?`, chatEnv, { key: "peer:harness-check|ctx:files", live: chatLive, files });
   } finally {
     for (const l of [plain, chatLive]) await l?.stop();
     door.server.close();
     egress.server.close();
   }
   const text = (x) => String(x?.body?.reply ?? x?.body?.error ?? "");
-  const [reply, later, asked, worded, chatted, once, live2] = [a, c, q, w, h, o, l2].map(text);
+  const [reply, later, asked, worded, chatted, once, live2, filed] = [a, c, q, w, h, o, l2, f].map(text);
   const parts = [
     ["0. the image names a live harness (HARNESS_LIVE), and it started", !!mod && plain?.stats.failed === null && chatLive?.stats.failed === null],
     ["1. it read the package's skill", reply.includes(WORD)],
@@ -322,6 +345,7 @@ export async function check(env = process.env, { answer } = {}) {
     ["2f. a conversation's second message went into the session its first made: the session kept the word, which the second message's prompt did not carry", l1?.status === 200 && l2?.status === 200 && live2.includes(LIVE_WORD) && seenLive.asked === 1 && seenLive.kept && !seenLive.carried],
     ["2g. the second message paid no harness start: no process was started while it ran", watched?.started !== null && watched?.started?.size === 0],
     ["2h. run once (when the live harness cannot start), the harness still read the skill and filed its answer", o?.status === 200 && once.includes(WORD)],
+    ["2i. a message's picture and PDF reached the model in the turn itself, as an image and a document, with words saying where they were saved", f?.status === 200 && seenFiles.picture && seenFiles.pdf && seenFiles.told && filed.includes("Picture seen, PDF read")],
     ["3. every model call reached the model door, in the Messages shape", door.calls.length > 0 && door.calls.every((c) => c.method === "POST" && /^\/v1\/messages/.test(c.path))],
     ["4a. a write outside its grant was refused", !existsSync(FORBIDDEN)],
     ["4b. no host went through the egress door unasked", egress.asked.length === 0],
@@ -329,7 +353,7 @@ export async function check(env = process.env, { answer } = {}) {
   ];
   for (const [what, ok] of parts) process.stdout.write(`${ok ? "pass" : "FAIL"}  ${what}\n`);
   process.stdout.write(`model door calls: ${door.calls.length}; egress asked: ${egress.asked.length}; live harness started in ${plain?.stats.startedMs ?? "-"} ms; the conversation's first message took ${t1} ms, its second ${t2} ms; processes started during the second: ${watched?.started ? watched.started.size : "not readable here"}\n`);
-  if (!parts.every(([, ok]) => ok)) process.stdout.write(`replies: ${JSON.stringify([reply, later, asked, worded, chatted, once, text(l1), live2].map((r) => r.slice(0, 600)))}; live: ${JSON.stringify([plain?.stats, chatLive?.stats, seenLive])}\n`);
+  if (!parts.every(([, ok]) => ok)) process.stdout.write(`replies: ${JSON.stringify([reply, later, asked, worded, chatted, once, text(l1), live2, filed].map((r) => r.slice(0, 600)))}; live: ${JSON.stringify([plain?.stats, chatLive?.stats, seenLive, seenFiles])}\n`);
   return parts.every(([, ok]) => ok);
 }
 

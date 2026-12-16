@@ -7,14 +7,14 @@
 // harness stands in, so every rule of the bookkeeping has a test.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
-import { answerOne, makeLive, networkUp, nextTurnPrompt, turnTiming } from "../bases/tenant-harness/harness-serve.mjs";
-import { finalWordsOf, liveConfig, modelOf, startLive as startOpencode, warmReads } from "../bases/tenant-harness/opencode-live.mjs";
-import { inputQueue, liveSession, startLive as startSdk } from "../bases/tenant-harness/claude-agent-sdk-run.mjs";
+import { FILE_MAX_BYTES, FILES_DIR, SHOW_MAX_BYTES, answerOne, filesForTurn, kindOf, makeLive, mediaTypeOf, networkUp, nextTurnPrompt, saveFiles, serve, sizeWords, takeAttached, turnTiming } from "../bases/tenant-harness/harness-serve.mjs";
+import { finalWordsOf, liveConfig, modelOf, partsOf, startLive as startOpencode, warmReads } from "../bases/tenant-harness/opencode-live.mjs";
+import { contentOf, inputQueue, liveSession, startLive as startSdk } from "../bases/tenant-harness/claude-agent-sdk-run.mjs";
 import { timingLine } from "../http-agent.mjs";
 
 const tmp = (p) => mkdtempSync(join(process.env.TEMP || tmpdir(), p));
@@ -424,4 +424,166 @@ test("http-agent logs how long the agent's own server took, with its timing in n
   assert.equal(m.message, "[http-agent] the agent's own server answered in 1234 ms (turn_ms 1200, first_step_ms 640, session new)");
   timingLine(10, undefined, (l) => lines.push(l));
   assert.equal(JSON.parse(lines[1]).message, "[http-agent] the agent's own server answered in 10 ms");
+});
+
+// ── the files a message carries (harness-serve.mjs /attach) ─────────────────
+
+const PNG = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8cfc0f01f0005000201a5b1e8a30000000049454e44ae426082", "hex");
+const fileRec = (dir, name, bytes, media_type) => saveFiles(dir, [{ name, media_type, bytes }])[0];
+
+test("files are saved in the workspace under their own names, a number in front when the name is taken, and one too large is not saved", () => {
+  const home = tmp("files-");
+  const a = saveFiles(home, [{ name: "meme.jpg", media_type: "image/jpeg", bytes: Buffer.from("one") }, { name: "meme.jpg", media_type: "", bytes: Buffer.from("two") }]);
+  assert.deepEqual(a.map((f) => basename(f.path)), ["meme.jpg", "2-meme.jpg"]);
+  assert.equal(readFileSync(a[1].path, "utf8"), "two");
+  assert.equal(a[1].media_type, "image/jpeg", "a file sent with no type is known by its name");
+  assert.equal(a[0].kind, "picture");
+  const later = saveFiles(home, [{ name: "meme.jpg", media_type: "image/jpeg", bytes: Buffer.from("three") }]);
+  assert.equal(basename(later[0].path), "3-meme.jpg", "an earlier message's file is never overwritten");
+  assert.equal(readFileSync(a[0].path, "utf8"), "one");
+  const big = saveFiles(home, [{ name: "huge.zip", media_type: "application/zip", bytes: Buffer.alloc(FILE_MAX_BYTES + 1) }])[0];
+  assert.equal(big.error, "too large");
+  assert.equal(existsSync(big.path), false);
+  assert.deepEqual(["report.pdf", "notes.csv", "a.json", "deck.pptx", "x.svg"].map((n) => kindOf(mediaTypeOf(n, ""))), ["pdf", "text", "text", "other", "text"]);
+});
+
+test("the words' last line names the files /attach saved; it is taken off only when every file it names is one", () => {
+  const pending = new Map([["/w/files/a.png", { path: "/w/files/a.png" }], ["/w/files/b.pdf", { path: "/w/files/b.pdf" }]]);
+  const t = takeAttached("what is this?\n\nAttached files: /w/files/a.png, /w/files/b.pdf", pending);
+  assert.equal(t.text, "what is this?");
+  assert.deepEqual(t.files.map((f) => f.path), ["/w/files/a.png", "/w/files/b.pdf"]);
+  assert.equal(pending.size, 0, "each file goes with one message");
+  const alone = takeAttached("Attached file: /w/files/c.png", new Map([["/w/files/c.png", { path: "/w/files/c.png" }]]));
+  assert.equal(alone.text, "");
+  assert.equal(alone.files.length, 1);
+  const theirs = takeAttached("my list\n\nAttached file: /etc/passwd", new Map());
+  assert.equal(theirs.text, "my list\n\nAttached file: /etc/passwd", "a line naming no saved file is the person's words");
+  assert.equal(theirs.files.length, 0);
+});
+
+test("a turn is told about each file: pictures and PDFs attached up to the most, a large PDF's text, text to read, the rest unreadable, each one not given said in a line", () => {
+  const home = tmp("files-");
+  const pic = fileRec(home, "meme.png", PNG, "image/png");
+  const pdf = fileRec(home, "small.pdf", Buffer.from("%PDF-1.4 small"), "application/pdf");
+  const bigPdf = fileRec(home, "big.pdf", Buffer.alloc(2000, 1), "application/pdf");
+  const bigPic = fileRec(home, "photo.jpg", Buffer.alloc(3000, 1), "image/jpeg");
+  const txt = fileRec(home, "notes.txt", Buffer.from("hello"), "text/plain");
+  const deck = fileRec(home, "deck.pptx", Buffer.from("PK"), "application/vnd.openxmlformats-officedocument.presentationml.presentation");
+  const ft = filesForTurn([pic, pdf, bigPdf, bigPic, txt, deck], { showMax: 1000, textOf: (p) => (p.endsWith("big.pdf") ? `${p}.txt` : null) });
+  assert.deepEqual(ft.shown.map((f) => [f.name, f.media_type]), [["meme.png", "image/png"], ["small.pdf", "application/pdf"]]);
+  assert.equal(ft.shown[0].data, PNG.toString("base64"));
+  assert.equal(ft.shownBytes, PNG.length + 14);
+  const words = ft.lines.join("\n");
+  assert.match(words, new RegExp(`${pic.path.replace(/\\/g, "\\\\")}, a picture \\(\\d+ bytes\\): attached to this message, so you can see it here`));
+  assert.match(words, /its text was taken out into .*big\.pdf\.txt\. Read that with your read tool/);
+  assert.match(words, /photo\.jpg, a picture \(3 KB\): too large to give you here, so you cannot see it/);
+  assert.match(words, /notes\.txt, text \(5 bytes\): read it with your read tool/);
+  assert.match(words, /deck\.pptx \(2 bytes\): a kind of file you cannot open here/);
+  assert.match(words, /never ask for them to be sent or described again/);
+  assert.deepEqual(ft.notes, [
+    "photo.jpg is 3 KB, more than the 1000 bytes a picture may be for the agent to see it, so it did not see it.",
+    "deck.pptx could not be opened here, so this answer works from the words.",
+  ]);
+  const once = filesForTurn([pic], { attach: false });
+  assert.equal(once.shown.length, 0, "run once, the prompt carries words only");
+  assert.match(once.lines.join("\n"), /open it with your read tool to see it/);
+  assert.equal(sizeWords(400 * 1024), "400 KB");
+  assert.equal(SHOW_MAX_BYTES, 400 * 1024);
+});
+
+test("a message's pictures go into the session's turn with its words; a reply says which files the agent was not given; one that would take the session over the most opens a new session", async () => {
+  const env = envFor({ HARNESS_CHAT: "1", HARNESS_SHOW_MAX_BYTES: String(PNG.length * 2 + 10) });
+  const home = tmp("files-");
+  const s = standIn(() => ({ ok: true, text: "A small picture." }));
+  const live = makeLive({ env, start: s.start });
+  const pic = fileRec(home, "meme.png", PNG, "image/png");
+  const deck = fileRec(home, "deck.pptx", Buffer.from("PK"), "");
+  const a = await answerOne("what is this?", env, { key: "k", live, files: [pic, deck] });
+  const sent = s.log.prompts[0].prompt;
+  assert.equal(typeof sent, "object");
+  assert.deepEqual(sent.files, [{ name: "meme.png", media_type: "image/png", data: PNG.toString("base64") }]);
+  assert.match(sent.text, /Files sent with this message, saved in your workspace under their own names:[\s\S]*The person's new message:\nwhat is this\?$/);
+  assert.equal(a.body.reply, "A small picture.\n\ndeck.pptx could not be opened here, so this answer works from the words.");
+  const pic2 = fileRec(home, "meme.png", PNG, "image/png");
+  await answerOne("and this?", env, { key: "k", live, conversation: conv("what is this?", "A small picture."), files: [pic2] });
+  assert.equal(s.log.prompts[1].session, 1, "two pictures fit the session");
+  const pic3 = fileRec(home, "meme.png", PNG, "image/png");
+  await answerOne("and this one?", env, { key: "k", live, conversation: conv("what is this?", "A small picture.", "and this?", "Another."), files: [pic3] });
+  assert.equal(s.log.prompts[2].session, 2, "a third would take the session over the most: a new session, given the conversation so far");
+  assert.match(s.log.prompts[2].prompt.text, /conversation so far/);
+  const none = await answerOne("hi", env, { key: "j", live });
+  assert.equal(typeof s.log.prompts.at(-1).prompt, "string", "a message of words alone is words");
+  assert.equal(none.body.reply, "A small picture.");
+  await live.stop();
+});
+
+test("harness-serve takes the files on /attach, and the message that names them carries them into the turn", async () => {
+  const root = tmp("serve-files-");
+  const bin = join(root, "harness.mjs");
+  // Run once (no live harness here): the harness prints the prompt's file lines back.
+  writeFileSync(bin, "const p = process.argv[2]; process.stdout.write(p.split('\\n').filter((l) => l.startsWith('- ')).join('\\n'));\n");
+  const env = { ...envFor(), AGENT_HARNESS_BIN: bin, HARNESS_JOBS: join(root, "jobs"), HARNESS_PORT: String(20000 + Math.floor(Math.random() * 20000)) };
+  const server = serve(env);
+  await new Promise((r) => server.once("listening", r));
+  const base = `http://127.0.0.1:${env.HARNESS_PORT}`;
+  try {
+    const form = new FormData();
+    form.append("file", new Blob([PNG], { type: "image/png" }), "meme.png");
+    form.append("file", new Blob(["a,b\n1,2\n"], { type: "text/csv" }), "sheet.csv");
+    const at = await fetch(`${base}/attach`, { method: "POST", body: form });
+    assert.equal(at.status, 200);
+    const { files } = await at.json();
+    assert.deepEqual(files.map((f) => basename(f)), ["meme.png", "sheet.csv"]);
+    assert.ok(files[0].startsWith(join(root, "jobs", "home", FILES_DIR)), "in the harness's workspace");
+    assert.deepEqual(readFileSync(files[0]), PNG);
+    const m = await fetch(`${base}/message`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: `Attached files: ${files.join(", ")}` }) });
+    assert.equal(m.status, 200);
+    const reply = (await m.json()).reply;
+    assert.match(reply, /meme\.png, a picture \(\d+ bytes\): open it with your read tool to see it/);
+    assert.match(reply, /sheet\.csv, text \(8 bytes\): read it with your read tool/);
+    const again = await fetch(`${base}/message`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: `Attached files: ${files.join(", ")}` }) });
+    assert.doesNotMatch((await again.json()).reply, /read tool/, "a file goes with one message only");
+  } finally {
+    server.close();
+  }
+});
+
+test("opencode and the Claude Agent SDK each put a turn's pictures and PDFs in front of the model in their own shape", () => {
+  const prompt = { text: "look", files: [{ name: "a.png", media_type: "image/png", data: "QUJD" }, { name: "r.pdf", media_type: "application/pdf", data: "UERG" }] };
+  assert.deepEqual(partsOf("hi"), [{ type: "text", text: "hi" }]);
+  assert.deepEqual(partsOf(prompt), [
+    { type: "text", text: "look" },
+    { type: "file", mime: "image/png", filename: "a.png", url: "data:image/png;base64,QUJD" },
+    { type: "file", mime: "application/pdf", filename: "r.pdf", url: "data:application/pdf;base64,UERG" },
+  ]);
+  assert.equal(contentOf("hi"), "hi");
+  assert.deepEqual(JSON.parse(JSON.stringify(contentOf(prompt))), [
+    { type: "text", text: "look" },
+    { type: "image", source: { type: "base64", media_type: "image/png", data: "QUJD" } },
+    { type: "document", source: { type: "base64", media_type: "application/pdf", data: "UERG" }, title: "r.pdf" },
+  ]);
+  const c = liveConfig({ AGENT_MODEL: "model-gateway/house-stack", MODEL_ENDPOINT: "http://127.0.0.1:8790", MODEL_PROTOCOL: "anthropic-messages" });
+  assert.deepEqual(c.provider["model-gateway"].models["house-stack"].modalities, { input: ["text", "image", "pdf"], output: ["text"] }, "opencode is told its model reads pictures and PDFs");
+});
+
+test("a new session is given the pictures the earlier turns carried, newest first, within the most; the person's new files come first", async () => {
+  const env = envFor({ HARNESS_CHAT: "1" });
+  const home = tmp("files-");
+  const meme = join(home, "meme.jpg");
+  writeFileSync(meme, PNG);
+  const s = standIn(() => ({ ok: true, text: "A cat in sunglasses." }));
+  const live = makeLive({ env, start: s.start });
+  const conversation = { format: "agentmesh-conversation-v1", turns: [
+    { from: "requester", text: "make a meme", files: [] },
+    { from: "agent", text: "Media Maker answered.", files: [{ name: "Meme: Deal with it.jpg", media_type: "image/jpeg", path: meme }] },
+  ] };
+  await answerOne("Describe the picture Media Maker made.", env, { key: "k", live, conversation });
+  const seed = s.log.prompts[0].prompt;
+  assert.deepEqual(seed.files.map((f) => [f.name, f.media_type, f.data]), [["Meme: Deal with it.jpg", "image/jpeg", PNG.toString("base64")]]);
+  assert.match(seed.text, /Files the earlier turns of this conversation carried, newest first[\s\S]*2-Meme_Deal_with_it\.jpg, a picture \(\d+ bytes\): attached to this message[\s\S]*The person's new message:/);
+  const next = await answerOne("Thanks!", env, { key: "k", live, conversation: { ...conversation, turns: [...conversation.turns, { from: "requester", text: "Describe the picture Media Maker made.", files: [] }, { from: "agent", text: "A cat in sunglasses.", files: [] }] } });
+  assert.equal(s.log.prompts[1].session, 1, "the session goes on");
+  assert.equal(typeof s.log.prompts[1].prompt, "string", "a session that has seen the picture is not given it again");
+  assert.equal(next.status, 200);
+  await live.stop();
 });

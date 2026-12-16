@@ -215,7 +215,11 @@ export function gatewayProvider(env = process.env) {
       name: "The host's model gateway",
       // The gateway takes no key; the client insists on one, so it is given a word that is not a key.
       options: { baseURL: endpoint + client[1], apiKey: "no-key-needed" },
-      models: { [name]: { name, ...limitOf(env) } },
+      // The House Stack's models (Claude, through the door) read pictures and
+      // PDFs. opencode takes a model it was not told this about as text only,
+      // and puts "this model does not support image input" in place of a
+      // picture the person sent (harness-serve.mjs, the files a message carries).
+      models: { [name]: { name, attachment: true, modalities: { input: ["text", "image", "pdf"], output: ["text"] }, ...limitOf(env) } },
     },
   };
 }
