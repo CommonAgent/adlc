@@ -380,7 +380,7 @@ export function pdfText(path, run = spawnSync) {
  * pictures and PDFs itself (a live harness); run once, the work is told to
  * open them with its read tool. `showMax`: the most they may come to.
  */
-export function filesForTurn(files, { attach = true, showMax = SHOW_MAX_BYTES, read = (p) => readFileSync(p), textOf = pdfText } = {}) {
+export function filesForTurn(files, { attach = true, showMax = SHOW_MAX_BYTES, read = (p) => readFileSync(p), textOf = pdfText, earlier = false } = {}) {
   const lines = [];
   const notes = [];
   const shown = [];
@@ -430,6 +430,9 @@ export function filesForTurn(files, { attach = true, showMax = SHOW_MAX_BYTES, r
     notes.push(`${f.name} could not be opened here, so this answer works from the words.`);
   }
   if (!lines.length) return { lines: [], shown, shownBytes, notes };
+  // The earlier turns' files, for a new session: what the conversation already
+  // carried. The person was told about any not given to the agent when it came.
+  if (earlier) return { lines: ["Files the earlier turns of this conversation carried, newest first (the turns above name them):", ...lines, ""], shown, shownBytes, notes: [] };
   return {
     lines: [
       `Files sent with this message, saved in your workspace under their own names:`,
@@ -739,9 +742,10 @@ export function makeLive({ env, start, max = Number(env.HARNESS_LIVE_SESSIONS) |
      * has followed every earlier turn, else into a new one given `seed` (the
      * whole framed prompt). A message whose pictures and PDFs (`shown`, in
      * bytes) would take its session over SHOW_MAX_BYTES goes into a new one too.
+     * `seedShown`: those of the seed, which also carries the earlier turns'.
      * Resolves the harness's outcome, with `continued` saying which.
      */
-    async turn({ key, turns, seed, next, timeoutMs, shown = 0 }) {
+    async turn({ key, turns, seed, next, timeoutMs, shown = 0, seedShown = shown }) {
       const h = await ready;
       if (h.alive && !h.alive()) throw new Error("the live harness stopped");
       const had = key ? conversations.get(key) : null;
@@ -758,7 +762,7 @@ export function makeLive({ env, start, max = Number(env.HARNESS_LIVE_SESSIONS) |
         openMs = Date.now() - opening;
         stats.sessions += 1;
       }
-      const entry = key ? { session, seen: turns, used: Date.now(), busy: null, shown: (continued ? c.shown : 0) + shown } : null;
+      const entry = key ? { session, seen: turns, used: Date.now(), busy: null, shown: continued ? c.shown + shown : seedShown } : null;
       if (entry) conversations.set(key, entry);
       const run = session.send(continued ? next : seed, { timeoutMs });
       if (entry) entry.busy = run;
@@ -826,12 +830,16 @@ export async function answerOne(text, env = process.env, { run = runHarness, now
     const chat = chatOf(isChat && !!skillsAsInstructions(pkg));
     // The pictures and PDFs go into the turn itself (the session's send takes { text, files }).
     const ft = filesForTurn(files, { attach: true, showMax: showMaxOf(env), textOf: pdfToText });
-    const withFiles = (words) => (ft.shown.length ? { text: words, files: ft.shown } : words);
-    const seed = withFiles(framedPrompt({ label: env.HARNESS_LABEL || "", pkg, jobDir, text, skills: skillsOf(pkg), turns, chat, files: ft.lines }));
-    const next = withFiles(nextTurnPrompt({ jobDir, text, chat: isChat, files: ft.lines }));
+    // A new session is also given the earlier turns' pictures and PDFs, newest
+    // first, in what is left of the most: a picture an agent delivered into the
+    // conversation earlier is one the person may ask about now.
+    const eft = filesForTurn(earlierFiles(jobDir, turns), { attach: true, showMax: showMaxOf(env) - ft.shownBytes, textOf: pdfToText, earlier: true });
+    const withFiles = (words, shown) => (shown.length ? { text: words, files: shown } : words);
+    const seed = withFiles(framedPrompt({ label: env.HARNESS_LABEL || "", pkg, jobDir, text, skills: skillsOf(pkg), turns, chat, files: [...eft.lines, ...ft.lines] }), [...eft.shown, ...ft.shown]);
+    const next = withFiles(nextTurnPrompt({ jobDir, text, chat: isChat, files: ft.lines }), ft.shown);
     notes = ft.notes;
     try {
-      t = await h.turn({ key: typeof key === "string" && key ? key : null, turns, seed, next, timeoutMs: (seconds - 15) * 1000, shown: ft.shownBytes });
+      t = await h.turn({ key: typeof key === "string" && key ? key : null, turns, seed, next, timeoutMs: (seconds - 15) * 1000, shown: ft.shownBytes, seedShown: ft.shownBytes + eft.shownBytes });
     } catch (e) {
       // The live harness itself failed (it stopped, or made no session): this message runs the harness once.
       say("ERROR", `the live harness failed (${String(e?.message ?? e).slice(0, 500)}); this message runs the harness once`);
@@ -847,8 +855,9 @@ export async function answerOne(text, env = process.env, { run = runHarness, now
     const chat = chatOf(!!instructionsFile);
     // Run once, the prompt is words only: pictures and PDFs are opened with the harness's read tool.
     const ft = filesForTurn(files, { attach: false, showMax: showMaxOf(env), textOf: pdfToText });
+    const eft = filesForTurn(earlierFiles(jobDir, turns), { attach: false, textOf: pdfToText, earlier: true });
     notes = ft.notes;
-    const prompt = framedPrompt({ label: env.HARNESS_LABEL || "", pkg, jobDir, text, skills: skillsOf(pkg), turns, chat, files: ft.lines });
+    const prompt = framedPrompt({ label: env.HARNESS_LABEL || "", pkg, jobDir, text, skills: skillsOf(pkg), turns, chat, files: [...eft.lines, ...ft.lines] });
     const childEnv = {
       ...harnessEnv(env, p, instructionsFile),
       MESH_JOB_DIR: jobDir, MESH_JOB_OUT: join(jobDir, OUT_DIR),
@@ -879,6 +888,26 @@ export async function answerOne(text, env = process.env, { run = runHarness, now
     return { status: 502, body: { error: reply || `The harness stopped without an answer (exit ${r.code}).` } };
   }
   return { status: 200, body: { reply: withNotes(reply || "The work finished and wrote no answer.", notes), files: filesIn(jobDir), timing } };
+}
+
+/** The files the earlier turns of a conversation carried, as placeConversation
+ *  put them in the job folder, newest turn first, each as saveFiles records
+ *  it; none for a first message or a file that did not come. */
+export function earlierFiles(jobDir, turns) {
+  if (!turns) return [];
+  let doc;
+  try { doc = JSON.parse(readFileSync(join(jobDir, CONVERSATION_FILE), "utf8")); } catch { return []; }
+  const out = [];
+  for (const t of [...(doc?.turns ?? [])].reverse()) {
+    for (const f of t?.files ?? []) {
+      if (typeof f?.path !== "string" || !f.path) continue;
+      let bytes;
+      try { bytes = statSync(f.path).size; } catch { continue; }
+      const media_type = mediaTypeOf(f.name, f.media_type);
+      out.push({ path: f.path, name: String(f.name ?? "file"), media_type, bytes, kind: kindOf(media_type) });
+    }
+  }
+  return out;
 }
 
 /** A reply with a line under it for each file the agent was not given (filesForTurn). */

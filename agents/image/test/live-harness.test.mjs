@@ -565,3 +565,25 @@ test("opencode and the Claude Agent SDK each put a turn's pictures and PDFs in f
   const c = liveConfig({ AGENT_MODEL: "model-gateway/house-stack", MODEL_ENDPOINT: "http://127.0.0.1:8790", MODEL_PROTOCOL: "anthropic-messages" });
   assert.deepEqual(c.provider["model-gateway"].models["house-stack"].modalities, { input: ["text", "image", "pdf"], output: ["text"] }, "opencode is told its model reads pictures and PDFs");
 });
+
+test("a new session is given the pictures the earlier turns carried, newest first, within the most; the person's new files come first", async () => {
+  const env = envFor({ HARNESS_CHAT: "1" });
+  const home = tmp("files-");
+  const meme = join(home, "meme.jpg");
+  writeFileSync(meme, PNG);
+  const s = standIn(() => ({ ok: true, text: "A cat in sunglasses." }));
+  const live = makeLive({ env, start: s.start });
+  const conversation = { format: "agentmesh-conversation-v1", turns: [
+    { from: "requester", text: "make a meme", files: [] },
+    { from: "agent", text: "Media Maker answered.", files: [{ name: "Meme: Deal with it.jpg", media_type: "image/jpeg", path: meme }] },
+  ] };
+  await answerOne("Describe the picture Media Maker made.", env, { key: "k", live, conversation });
+  const seed = s.log.prompts[0].prompt;
+  assert.deepEqual(seed.files.map((f) => [f.name, f.media_type, f.data]), [["Meme: Deal with it.jpg", "image/jpeg", PNG.toString("base64")]]);
+  assert.match(seed.text, /Files the earlier turns of this conversation carried, newest first[\s\S]*2-Meme_Deal_with_it\.jpg, a picture \(\d+ bytes\): attached to this message[\s\S]*The person's new message:/);
+  const next = await answerOne("Thanks!", env, { key: "k", live, conversation: { ...conversation, turns: [...conversation.turns, { from: "requester", text: "Describe the picture Media Maker made.", files: [] }, { from: "agent", text: "A cat in sunglasses.", files: [] }] } });
+  assert.equal(s.log.prompts[1].session, 1, "the session goes on");
+  assert.equal(typeof s.log.prompts[1].prompt, "string", "a session that has seen the picture is not given it again");
+  assert.equal(next.status, 200);
+  await live.stop();
+});
