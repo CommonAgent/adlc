@@ -293,9 +293,14 @@ class WhatTheJobIsGiven(unittest.TestCase):
         # escalate, and their scripts call the model themselves. Read as
         # "wakes no model", they were deployed with no key and every job
         # refused (2026-09-23). calls_model says so, and gets the key only.
+        # process-runner is a package whose command runs every job; from 0.42.2
+        # it also has a model system for reading a room's words, so both are
+        # taken off here to start from a scripted package with neither.
         scripted = json.loads(json.dumps(PKGS["process-runner"]["install"]))
+        scripted.pop("systems", None)
         for spec in scripted["run"].values():
             spec.pop("escalate_when", None)
+            spec.pop("calls_model", None)
         self.assertFalse(image.needs_model_key(scripted))
         next(iter(scripted["run"].values()))["calls_model"] = True
         self.assertFalse(image.wakes_a_model(scripted))
