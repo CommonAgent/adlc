@@ -334,7 +334,7 @@ export function saveFiles(home, uploads, fs = { existsSync, mkdirSync, writeFile
 
 /** The files of one multipart/form-data body: every part that is a file, { name, media_type, bytes }. */
 export async function formFiles(body, contentType) {
-  const form = await new Request("http://harness-serve/attach", { method: "POST", headers: { "content-type": String(contentType ?? "") }, body }).formData();
+  const form = await new Response(body, { headers: { "content-type": String(contentType ?? "") } }).formData();
   const out = [];
   for (const [, v] of form.entries()) {
     if (typeof v === "string") continue;
