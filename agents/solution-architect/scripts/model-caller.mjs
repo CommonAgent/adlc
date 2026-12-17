@@ -100,6 +100,16 @@ export const ANTHROPIC_VERSION = "2023-06-01";
 export const JSON_SYSTEM = "Answer with JSON only: one JSON value, with no words before or after it and no code fence.";
 /** The effort levels an anthropic-messages call may ask for, and "off" for no thinking. */
 export const EFFORTS = ["off", "low", "medium", "high"];
+/** What "no thinking" is, in each Claude model's own terms. Claude Sonnet 5.5 and later refuse {type: "disabled"} (a 400: "To turn
+ *  thinking off on this model, send between_tools"); between_tools is its one off, and means the model does not think before it
+ *  answers. Claude Opus 5.5, Fable and Mythos cannot turn thinking off at all (disabled is a 400 at every effort), so the nearest
+ *  thing is no thinking field and the lowest effort. Every other model takes disabled. */
+export function thinkingOff(model) {
+  const name = String(model ?? "").toLowerCase();
+  if (/sonnet-5-([5-9]|\d\d)/.test(name)) return { thinking: { type: "between_tools" } };
+  if (/(opus-5-([5-9]|\d\d)|fable|mythos)/.test(name)) return { output_config: { effort: "low" } };
+  return { thinking: { type: "disabled" } };
+}
 /** The media types a picture in a prompt may have: the ones all three formats take. */
 export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
@@ -189,7 +199,7 @@ export function requestFor(prompt, settings, { maxOutputTokens, json = false, sy
       : text;
     const body = { model: settings.name, max_tokens: limit, messages: [{ role: "user", content }] };
     if (sys) body.system = sys;
-    if (effort === "off") body.thinking = { type: "disabled" };
+    if (effort === "off") Object.assign(body, thinkingOff(settings.name));
     else if (effort) body.output_config = { effort };
     if (stream) body.stream = true;
     return { url: urlFor(settings), headers, body };
