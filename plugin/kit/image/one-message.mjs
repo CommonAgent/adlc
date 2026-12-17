@@ -1590,6 +1590,85 @@ export function startGateway(env = process.env, { waitMs = 15_000 } = {}) {
   return { child, ready, port: plan.port };
 }
 
+// WAIT FOR THE NETWORK BEFORE THE WORK STARTS. On a freshly started Cloud Run
+// job container, outbound internet does not answer for the first few seconds
+// (Direct VPC egress through Cloud NAT: a probe from a throwaway job took 5.2 s
+// to make its first connection and 23-86 ms after). Node 22's fetch tries each
+// address for 250 ms (Happy Eyeballs), so the work's first web request failed
+// in under a second with ETIMEDOUT: Brand Reader on a company's own site,
+// 2026-12-16 and 2026-11-25. The wait is here, once, for every worker, so no
+// agent has to retry its first request.
+//
+// The probe is a real TCP connection to a public address on 443, by address
+// and not by name, so it travels the same NAT path the work's requests take
+// (Private Google Access never serves it) and does not depend on DNS, which
+// the metadata resolver answers before the NAT is ready. Two unrelated
+// operators, so one being unreachable is not read as "no network". It retries
+// with a short backoff, and when the ceiling passes the work starts anyway,
+// because a job that never started is worse than one whose first request
+// fails: the log says the network was not ready.
+export const NETWORK_PROBE_HOSTS = ["1.1.1.1", "9.9.9.9"];
+export const NETWORK_PROBE_PORT = 443;
+export const NETWORK_WAIT_CEILING_MS = 20_000;
+
+/** Retry `attempt()` (true when the network answered) with a backoff of
+ *  250 ms doubling to 1 s, until it succeeds or `ceilingMs` has passed.
+ *  Returns {ready, tries, waitedMs}. Never throws for a failed attempt, and
+ *  never waits past the ceiling. `sleep` and `now` are the clock, so a test
+ *  can run it without waiting. */
+export function waitUntilReachable({
+  attempt, sleep, now = Date.now, ceilingMs = NETWORK_WAIT_CEILING_MS, firstDelayMs = 250, maxDelayMs = 1000,
+}) {
+  const start = now();
+  let delay = firstDelayMs;
+  let tries = 0;
+  for (;;) {
+    tries += 1;
+    let ok = false;
+    try { ok = attempt() === true; } catch { ok = false; }
+    const waitedMs = now() - start;
+    if (ok) return { ready: true, tries, waitedMs };
+    const left = ceilingMs - waitedMs;
+    if (left <= 0) return { ready: false, tries, waitedMs };
+    sleep(Math.min(delay, left));
+    delay = Math.min(delay * 2, maxDelayMs);
+  }
+}
+
+/** One real connection attempt to any of the probe hosts: true when a TCP
+ *  connection opened. Each host gets two seconds. */
+function connectOnce(hosts = NETWORK_PROBE_HOSTS, port = NETWORK_PROBE_PORT) {
+  const code = `const net=require("node:net");const hosts=${JSON.stringify(hosts)};let i=0;`
+    + `(function next(){if(i>=hosts.length)process.exit(1);const s=net.connect({host:hosts[i++],port:${Number(port)},autoSelectFamily:false});`
+    + `s.setTimeout(2000);s.on("connect",()=>{s.destroy();process.exit(0)});`
+    + `s.on("timeout",()=>{s.destroy();next()});s.on("error",()=>{s.destroy();next()})})();`;
+  const r = spawnSync(process.execPath, ["-e", code], { timeout: hosts.length * 2000 + 2000 });
+  return r.status === 0;
+}
+
+function infoLine(message, severity = "INFO", write = (s) => process.stderr.write(s)) {
+  write(`${JSON.stringify({ severity, message: `[one-message] ${message}`, component: "one-message", kind: "network" })}\n`);
+}
+
+/** Wait until outbound internet answers, on a Cloud Run job only (CLOUD_RUN_JOB
+ *  is set by Cloud Run; on a host or in a test there is nothing to wait for),
+ *  and say in the log how long it took, or that the ceiling passed. Returns
+ *  the result, or null when it did not apply. */
+export function waitForNetwork(env = process.env, {
+  attempt = () => connectOnce(),
+  sleep = (ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); },
+  now = Date.now,
+  ceilingMs = NETWORK_WAIT_CEILING_MS,
+  log = infoLine,
+} = {}) {
+  if (!String(env.CLOUD_RUN_JOB ?? "").trim()) return null;
+  const r = waitUntilReachable({ attempt, sleep, now, ceilingMs });
+  const secs = (r.waitedMs / 1000).toFixed(1);
+  if (r.ready) log(`outbound network ready after ${secs} seconds (${r.tries} ${r.tries === 1 ? "try" : "tries"})`);
+  else log(`the network was not ready after ${secs} seconds (${r.tries} tries); starting the work anyway`, "WARNING");
+  return r;
+}
+
 function runProgram(argv, where, env) {
   const r = spawnSync(argv[0], argv.slice(1), {
     cwd: where.home,
@@ -1673,6 +1752,7 @@ export function runOne(env = process.env) {
   // writes into the job folder from here on.
   where.storage = openStorageGuard();
   if (where.storage) guardThisProcess(where.storage.log);
+  waitForNetwork(env);
   const gateway = startGateway(env);
   const memory = watchMemory();
 
