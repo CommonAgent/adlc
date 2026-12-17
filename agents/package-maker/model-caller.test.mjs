@@ -394,3 +394,20 @@ test("every package's copy of the caller is this one", () => {
     assert.ok(readFileSync(copy).equals(canonical), `${agent}/scripts/model-caller.mjs is not package-maker/shared/model-caller.mjs`);
   }
 });
+
+test("anthropic-messages: thinking off is each Claude model's own off (Sonnet 5.5 refuses disabled)", async () => {
+  const s = await standIn(() => ({ json: { content: [{ type: "text", text: "ok" }], stop_reason: "end_turn" } }));
+  try {
+    const sent = async (name) => {
+      const env = { MODEL_NAME: name, MODEL_ENDPOINT: s.origin, MODEL_KEY: "", MODEL_PROTOCOL: "anthropic-messages" };
+      await callModel("hi", { env, effort: "off" });
+      return s.seen[s.seen.length - 1].body;
+    };
+    assert.deepEqual((await sent("claude-sonnet-5-5")).thinking, { type: "between_tools" });
+    assert.deepEqual((await sent("claude-haiku-5-5")).thinking, { type: "disabled" });
+    assert.deepEqual((await sent("claude-sonnet-5")).thinking, { type: "disabled" });
+    const opus = await sent("claude-opus-5-5");
+    assert.equal(opus.thinking, undefined);
+    assert.deepEqual(opus.output_config, { effort: "low" });
+  } finally { await s.close(); }
+});
