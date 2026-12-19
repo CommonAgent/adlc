@@ -469,7 +469,7 @@ test("a harness try is built on the harness's image from the catalogue, with the
   assert.equal(ins.harness.name, "claude-agent-sdk");
   const catalogue = readFileSync(join(IMAGE, "bases", "tenant-harnesses.json"), "utf8");
   const layer = readLayer(ins, { settings: T, readFile: (p) => (p.endsWith("tenant-harnesses.json") ? catalogue : layerFiles()[Object.keys(layerFiles()).find((k) => p.endsWith(k.split("/").pop())) ?? ""] ?? "x") });
-  assert.equal(layer.harness, "us-east1-docker.pkg.dev/example-tenants/tries/harness-claude-agent-sdk:0.3.323-13");
+  assert.equal(layer.harness, "us-east1-docker.pkg.dev/example-tenants/tries/harness-claude-agent-sdk:0.3.323-14");
   const cfg = buildConfig(ins, resourcesFor(ins).image, null, layer);
   assert.ok(!JSON.stringify(cfg.steps).includes("$"), "no dollar sign in any step");
   // The harness's files are carried in before the first build, which reads the written Dockerfile.
@@ -480,7 +480,7 @@ test("a harness try is built on the harness's image from the catalogue, with the
   }
   const got = Object.fromEntries(Object.entries(parts).map(([k, v]) => [k, gunzipSync(Buffer.from(v.join(""), "base64")).toString("utf8")]));
   assert.deepEqual(Object.keys(got).sort(), ["Dockerfile", "mcp.json", "plugin.json"]);
-  assert.match(got.Dockerfile, /^FROM us-east1-docker\.pkg\.dev\/example-tenants\/tries\/harness-claude-agent-sdk:0\.3\.323-13$/m);
+  assert.match(got.Dockerfile, /^FROM us-east1-docker\.pkg\.dev\/example-tenants\/tries\/harness-claude-agent-sdk:0\.3\.323-14$/m);
   assert.match(got.Dockerfile, /^COPY \["skills\/ai-sdk", "\/opt\/agent\/plugin\/skills\/ai-sdk"\]$/m);
   assert.match(got.Dockerfile, /^COPY \["\.agentmesh-harness\/mcp\.json", "\/opt\/agent\/plugin\/mcp\.json"\]$/m);
   assert.ok(!/hooks/.test(got.Dockerfile), "no hooks are copied");
