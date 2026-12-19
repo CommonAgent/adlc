@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
-import { FILE_MAX_BYTES, FILES_DIR, SHOW_MAX_BYTES, answerOne, filesForTurn, kindOf, makeLive, mediaTypeOf, networkUp, nextTurnPrompt, saveFiles, serve, sizeWords, takeAttached, turnTiming } from "../bases/tenant-harness/harness-serve.mjs";
+import { FILE_MAX_BYTES, unreadableWhat, FILES_DIR, SHOW_MAX_BYTES, answerOne, filesForTurn, kindOf, makeLive, mediaTypeOf, networkUp, nextTurnPrompt, saveFiles, serve, sizeWords, takeAttached, turnTiming } from "../bases/tenant-harness/harness-serve.mjs";
 import { finalWordsOf, liveConfig, modelOf, partsOf, startLive as startOpencode, warmReads } from "../bases/tenant-harness/opencode-live.mjs";
 import { contentOf, inputQueue, liveSession, startLive as startSdk } from "../bases/tenant-harness/claude-agent-sdk-run.mjs";
 import { timingLine } from "../http-agent.mjs";
@@ -478,11 +478,11 @@ test("a turn is told about each file: pictures and PDFs attached up to the most,
   assert.match(words, /its text was taken out into .*big\.pdf\.txt\. Read that with your read tool/);
   assert.match(words, /photo\.jpg, a picture \(3 KB\): too large to give you here, so you cannot see it/);
   assert.match(words, /notes\.txt, text \(5 bytes\): read it with your read tool/);
-  assert.match(words, /deck\.pptx \(2 bytes\): a kind of file you cannot open here/);
+  assert.match(words, /deck\.pptx \(2 bytes\): a PowerPoint presentation, which you cannot open here\. Work from its name/);
   assert.match(words, /never ask for them to be sent or described again/);
   assert.deepEqual(ft.notes, [
     "photo.jpg is 3 KB, more than the 1000 bytes a picture may be for the agent to see it, so it did not see it.",
-    "deck.pptx could not be opened here, so this answer works from the words.",
+    "deck.pptx is a PowerPoint presentation, which I can't open here, so this answer works from the words.",
   ]);
   const once = filesForTurn([pic], { attach: false });
   assert.equal(once.shown.length, 0, "run once, the prompt carries words only");
@@ -503,7 +503,7 @@ test("a message's pictures go into the session's turn with its words; a reply sa
   assert.equal(typeof sent, "object");
   assert.deepEqual(sent.files, [{ name: "meme.png", media_type: "image/png", data: PNG.toString("base64") }]);
   assert.match(sent.text, /Files sent with this message, saved in your workspace under their own names:[\s\S]*The person's new message:\nwhat is this\?$/);
-  assert.equal(a.body.reply, "A small picture.\n\ndeck.pptx could not be opened here, so this answer works from the words.");
+  assert.equal(a.body.reply, "A small picture.\n\ndeck.pptx is a PowerPoint presentation, which I can't open here, so this answer works from the words.");
   const pic2 = fileRec(home, "meme.png", PNG, "image/png");
   await answerOne("and this?", env, { key: "k", live, conversation: conv("what is this?", "A small picture."), files: [pic2] });
   assert.equal(s.log.prompts[1].session, 1, "two pictures fit the session");
@@ -586,4 +586,43 @@ test("a new session is given the pictures the earlier turns carried, newest firs
   assert.equal(typeof s.log.prompts[1].prompt, "string", "a session that has seen the picture is not given it again");
   assert.equal(next.status, 200);
   await live.stop();
+});
+
+/** A ZIP of the given names, stored with no compression (enough for its listing). */
+function zipOf(names) {
+  const locals = [], centrals = [];
+  let offset = 0;
+  for (const name of names) {
+    const nb = Buffer.from(name), data = Buffer.from("x");
+    const l = Buffer.alloc(30); l.writeUInt32LE(0x04034b50, 0); l.writeUInt32LE(1, 18); l.writeUInt32LE(1, 22); l.writeUInt16LE(nb.length, 26);
+    const c = Buffer.alloc(46); c.writeUInt32LE(0x02014b50, 0); c.writeUInt32LE(1, 20); c.writeUInt32LE(1, 24); c.writeUInt16LE(nb.length, 28); c.writeUInt32LE(offset, 42);
+    locals.push(l, nb, data); centrals.push(c, nb); offset += 30 + nb.length + 1;
+  }
+  const cd = Buffer.concat(centrals), end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(names.length, 8); end.writeUInt16LE(names.length, 10); end.writeUInt32LE(cd.length, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, cd, end]);
+}
+
+test("a file the harness cannot open is named for what it is, with its full name, never as a bare 'could not be opened'", () => {
+  const home = tmp("files-");
+  const pics = fileRec(home, "pictures.zip", zipOf(Array.from({ length: 12 }, (_, i) => `figure-${i + 1}.png`)), "application/zip");
+  const mixed = fileRec(home, "bundle.zip", zipOf(["a.png", "notes.txt", "folder/"]), "");
+  const one = fileRec(home, "one.zip", zipOf(["only.jpg"]), "application/zip");
+  const broken = fileRec(home, "broken.zip", Buffer.from("not a zip"), "application/zip");
+  const song = fileRec(home, "song.mp3", Buffer.from("ID3"), "audio/mpeg");
+  const odd = fileRec(home, "thing.bin", Buffer.from("x"), "");
+  assert.equal(unreadableWhat(pics), "an archive of 12 pictures");
+  assert.equal(unreadableWhat(mixed), "an archive of 2 files");
+  assert.equal(unreadableWhat(one), "an archive of 1 picture");
+  assert.equal(unreadableWhat(broken), "an archive");
+  assert.equal(unreadableWhat(song), "an audio recording");
+  const ft = filesForTurn([pics, mixed, song, odd]);
+  assert.deepEqual(ft.notes, [
+    "pictures.zip is an archive of 12 pictures, which I can't open here, so this answer works from the words.",
+    "bundle.zip is an archive of 2 files, which I can't open here, so this answer works from the words.",
+    "song.mp3 is an audio recording, which I can't open here, so this answer works from the words.",
+    "thing.bin is a kind of file I can't open here, so this answer works from the words.",
+  ]);
+  assert.match(ft.lines.join("\n"), /pictures\.zip \(\d+ (?:bytes|KB)\): an archive of 12 pictures, which you cannot open here\./);
+  assert.equal(mediaTypeOf("pictures.zip", ""), "application/zip");
 });

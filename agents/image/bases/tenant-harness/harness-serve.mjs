@@ -274,6 +274,9 @@ const BY_EXTENSION = {
   ".html": "text/html", ".htm": "text/html", ".css": "text/css", ".js": "text/javascript", ".mjs": "text/javascript", ".ts": "text/plain",
   ".py": "text/x-python", ".sh": "text/x-shellscript", ".sql": "text/plain", ".log": "text/plain", ".ini": "text/plain", ".toml": "text/plain",
   ".svg": "image/svg+xml", ".ics": "text/calendar", ".vtt": "text/vtt", ".srt": "text/plain",
+  ".zip": "application/zip", ".gz": "application/gzip", ".tar": "application/x-tar",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
 };
 const TEXT_TYPES = /^(text\/.+|application\/(json|jsonl|x-ndjson|xml|yaml|x-yaml|javascript|sql|toml|csv)|image\/svg\+xml|application\/[a-z0-9.+-]+\+(json|xml))$/;
 
@@ -303,6 +306,52 @@ export function sizeWords(bytes) {
   if (bytes < 1024) return `${bytes} bytes`;
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${(bytes / 1024 / 1024).toFixed(1).replace(/\.0$/, "")} MB`;
+}
+
+const ARCHIVE_TYPES = /zip|gzip|x-tar|x-7z|x-rar|compressed/;
+const PICTURE_NAME = /\.(png|jpe?g|gif|webp|bmp|svg|tiff?|heic)$/i;
+
+/** The names in a ZIP's central directory, or null when the bytes are not one that can be read. */
+export function zipNames(buf) {
+  try {
+    const end = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+    if (end < 0) return null;
+    let at = buf.readUInt32LE(end + 16);
+    const count = buf.readUInt16LE(end + 10);
+    const names = [];
+    for (let i = 0; i < count; i++) {
+      if (buf.readUInt32LE(at) !== 0x02014b50) return null;
+      const n = buf.readUInt16LE(at + 28), x = buf.readUInt16LE(at + 30), c = buf.readUInt16LE(at + 32);
+      names.push(buf.toString("utf8", at + 46, at + 46 + n));
+      at += 46 + n + x + c;
+    }
+    return names;
+  } catch { return null; }
+}
+
+/**
+ * What a file this harness cannot open is, in words a person would use, for the
+ * line that says so: "an archive of 12 pictures", "a PowerPoint presentation",
+ * "an audio recording". An archive is counted from its own listing (`read`
+ * gives its bytes); a kind with no word of its own is "a file of a kind that
+ * cannot be opened here".
+ */
+export function unreadableWhat(f, read = (p) => readFileSync(p)) {
+  const t = String(f.media_type ?? "");
+  if (/presentation|ms-powerpoint/.test(t)) return "a PowerPoint presentation";
+  if (/wordprocessing|msword/.test(t)) return "a Word document";
+  if (/spreadsheet|ms-excel/.test(t)) return "a spreadsheet";
+  if (t.startsWith("audio/")) return "an audio recording";
+  if (t.startsWith("video/")) return "a video";
+  if (ARCHIVE_TYPES.test(t)) {
+    let names = null;
+    if (/zip/.test(t)) { try { names = zipNames(read(f.path)); } catch { /* counted as an archive without a number */ } }
+    const files = (names ?? []).filter((n) => !n.endsWith("/"));
+    if (!files.length) return "an archive";
+    if (files.every((n) => PICTURE_NAME.test(n))) return `an archive of ${files.length} ${files.length === 1 ? "picture" : "pictures"}`;
+    return `an archive of ${files.length} ${files.length === 1 ? "file" : "files"}`;
+  }
+  return "a file of a kind that cannot be opened here";
 }
 
 /** A name a file may be saved under: its own, with only letters, digits, dot, dash and underscore. */
@@ -426,8 +475,10 @@ export function filesForTurn(files, { attach = true, showMax = SHOW_MAX_BYTES, r
       lines.push(`- ${f.path}, text (${size}): read it with your read tool.`);
       continue;
     }
-    lines.push(`- ${f.path} (${size}): a kind of file you cannot open here. Work from its name and the words, and never ask for it again.`);
-    notes.push(`${f.name} could not be opened here, so this answer works from the words.`);
+    const what = unreadableWhat(f, read);
+    const generic = what === "a file of a kind that cannot be opened here";
+    lines.push(`- ${f.path} (${size}): ${generic ? `${what}` : `${what}, which you cannot open here`}. Work from its name and the words, and never ask for it again.`);
+    notes.push(generic ? `${f.name} is a kind of file I can't open here, so this answer works from the words.` : `${f.name} is ${what}, which I can't open here, so this answer works from the words.`);
   }
   if (!lines.length) return { lines: [], shown, shownBytes, notes };
   // The earlier turns' files, for a new session: what the conversation already
