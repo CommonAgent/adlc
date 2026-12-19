@@ -478,11 +478,10 @@ test("a turn is told about each file: pictures and PDFs attached up to the most,
   assert.match(words, /its text was taken out into .*big\.pdf\.txt\. Read that with your read tool/);
   assert.match(words, /photo\.jpg, a picture \(3 KB\): too large to give you here, so you cannot see it/);
   assert.match(words, /notes\.txt, text \(5 bytes\): read it with your read tool/);
-  assert.match(words, /deck\.pptx \(2 bytes\): a PowerPoint presentation, which you cannot open here\. Work from its name/);
+  assert.match(words, /deck\.pptx \(2 bytes\): a PowerPoint presentation, which you cannot open here\. Tell the person plainly/);
   assert.match(words, /never ask for them to be sent or described again/);
   assert.deepEqual(ft.notes, [
     "photo.jpg is 3 KB, more than the 1000 bytes a picture may be for the agent to see it, so it did not see it.",
-    "deck.pptx is a PowerPoint presentation, which I can't open here, so this answer works from the words.",
   ]);
   const once = filesForTurn([pic], { attach: false });
   assert.equal(once.shown.length, 0, "run once, the prompt carries words only");
@@ -503,7 +502,8 @@ test("a message's pictures go into the session's turn with its words; a reply sa
   assert.equal(typeof sent, "object");
   assert.deepEqual(sent.files, [{ name: "meme.png", media_type: "image/png", data: PNG.toString("base64") }]);
   assert.match(sent.text, /Files sent with this message, saved in your workspace under their own names:[\s\S]*The person's new message:\nwhat is this\?$/);
-  assert.equal(a.body.reply, "A small picture.\n\ndeck.pptx is a PowerPoint presentation, which I can't open here, so this answer works from the words.");
+  assert.equal(a.body.reply, "A small picture.", "the reply gets no fixed line about the deck: the agent says it, from the turn's instructions");
+  assert.match(sent.text, /deck\.pptx \(2 bytes\): a PowerPoint presentation, which you cannot open here\. Tell the person plainly in your answer, naming the file, that you cannot open it/);
   const pic2 = fileRec(home, "meme.png", PNG, "image/png");
   await answerOne("and this?", env, { key: "k", live, conversation: conv("what is this?", "A small picture."), files: [pic2] });
   assert.equal(s.log.prompts[1].session, 1, "two pictures fit the session");
@@ -617,12 +617,10 @@ test("a file the harness cannot open is named for what it is, with its full name
   assert.equal(unreadableWhat(broken), "an archive");
   assert.equal(unreadableWhat(song), "an audio recording");
   const ft = filesForTurn([pics, mixed, song, odd]);
-  assert.deepEqual(ft.notes, [
-    "pictures.zip is an archive of 12 pictures, which I can't open here, so this answer works from the words.",
-    "bundle.zip is an archive of 2 files, which I can't open here, so this answer works from the words.",
-    "song.mp3 is an audio recording, which I can't open here, so this answer works from the words.",
-    "thing.bin is a kind of file I can't open here, so this answer works from the words.",
-  ]);
-  assert.match(ft.lines.join("\n"), /pictures\.zip \(\d+ (?:bytes|KB)\): an archive of 12 pictures, which you cannot open here\./);
+  assert.deepEqual(ft.notes, [], "nothing is appended to the reply: the turn's instructions carry the reason");
+  assert.match(ft.lines.join("\n"), /pictures\.zip \(\d+ (?:bytes|KB)\): an archive of 12 pictures, which you cannot open here\. Tell the person plainly/);
+  assert.match(ft.lines.join("\n"), /bundle\.zip \(\d+ (?:bytes|KB)\): an archive of 2 files, which you cannot open here\./);
+  assert.match(ft.lines.join("\n"), /song\.mp3 \(\d+ (?:bytes|KB)\): an audio recording, which you cannot open here\./);
+  assert.match(ft.lines.join("\n"), /thing\.bin \(\d+ (?:bytes|KB)\): a file of a kind that cannot be opened here\./);
   assert.equal(mediaTypeOf("pictures.zip", ""), "application/zip");
 });

@@ -477,8 +477,8 @@ export function filesForTurn(files, { attach = true, showMax = SHOW_MAX_BYTES, r
     }
     const what = unreadableWhat(f, read);
     const generic = what === "a file of a kind that cannot be opened here";
-    lines.push(`- ${f.path} (${size}): ${generic ? `${what}` : `${what}, which you cannot open here`}. Work from its name and the words, and never ask for it again.`);
-    notes.push(generic ? `${f.name} is a kind of file I can't open here, so this answer works from the words.` : `${f.name} is ${what}, which I can't open here, so this answer works from the words.`);
+    lines.push(`- ${f.path} (${size}): ${generic ? `${what}` : `${what}, which you cannot open here`}. Tell the person plainly in your answer, naming the file, that you cannot open it; work from its name and the words, and never ask for it again.`);
+    // No fixed line is added to the reply: the model says it itself (the person read it twice).
   }
   if (!lines.length) return { lines: [], shown, shownBytes, notes };
   // The earlier turns' files, for a new session: what the conversation already
