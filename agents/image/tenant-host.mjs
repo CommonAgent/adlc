@@ -43,6 +43,12 @@
 // the session ran, for the platform's run accounting. Cloud Run bills only
 // while a request is open, and takes the idle instance away on its own.
 //
+// HELD AWAKE. A person's own assistant is kept up while its person is there:
+// the platform asks for a hold with the wake, and again with a touch as they
+// go on, and the idle window starts when the hold ends. A held session ends
+// at a quiet moment before the longest it may run, and the platform starts
+// the next one at once.
+//
 // AN OUTSIDE AGENT TRIED ON THE MESH (docs/try-mode-plan.md, "The adapter on
 // it") runs on this same host: the deployment manager's adapter layer puts
 // node, the adapter and this file in places of their own on the agent's own
@@ -827,10 +833,15 @@ export function busyOf(a) {
   return !!a && ((a.jobs?.size ?? 0) > 0 || (a.replying?.size ?? 0) > 0 || (a.startRetries?.size ?? 0) > 0);
 }
 
+/** How long before the longest a session may run a held one ends, at a moment with nothing under way, to be started again: its person's next message never meets the limit. */
+export const RENEW_BEFORE_MS = 10 * 60_000;
+
 /** Why a session ends now, or null: nothing has happened for the idle
- *  window and nothing is under way, or it has run as long as one may. */
-export function sessionEnd({ busy, sinceChangeMs, sinceStartMs, idleMs, maxMs }) {
+ *  window and nothing is under way, it has run as long as one may, or it is
+ *  held and near that, with nothing under way ("renew"). */
+export function sessionEnd({ busy, held = false, sinceChangeMs, sinceStartMs, idleMs, maxMs }) {
   if (sinceStartMs >= maxMs) return "limit";
+  if (held && !busy && sinceStartMs >= maxMs - RENEW_BEFORE_MS && sinceStartMs > RENEW_BEFORE_MS) return "renew";
   if (!busy && sinceChangeMs >= idleMs) return "idle";
   return null;
 }
@@ -851,8 +862,11 @@ export function wakeWindows(env = process.env) {
  * { agent(), readyMs, died (a promise of why the adapter stopped), close(why) }.
  * `beat` is called every beatMs with where it stands; `abandoned()` says the
  * platform stopped waiting, which ends it as soon as nothing is under way.
+ * `heldUntil()` is how long the platform asked for it to stay up with nothing
+ * happening, while its person is there: the idle window starts after that. The
+ * longest a session may run (maxMs) is not moved by it.
  */
-export async function runSession({ open, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), idleMs, maxMs, tickMs = 2000, beatMs = BEAT_MS, beat = () => {}, ready = () => {}, abandoned = () => false }) {
+export async function runSession({ open, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), idleMs, maxMs, tickMs = 2000, beatMs = BEAT_MS, beat = () => {}, ready = () => {}, abandoned = () => false, heldUntil = () => 0 }) {
   const t0 = now();
   let s;
   try {
@@ -876,8 +890,9 @@ export async function runSession({ open, now = Date.now, sleep = (ms) => new Pro
     const a = s.agent();
     const next = activityOf(a);
     if (next !== sig) { sig = next; changed = now(); }
+    if (heldUntil() > changed) changed = Math.min(heldUntil(), now());
     const busy = busyOf(a);
-    ended = sessionEnd({ busy, sinceChangeMs: abandoned() ? Infinity : now() - changed, sinceStartMs: now() - t0, idleMs, maxMs });
+    ended = sessionEnd({ busy, held: heldUntil() > now(), sinceChangeMs: abandoned() ? Infinity : now() - changed, sinceStartMs: now() - t0, idleMs, maxMs });
     if (ended) break;
     if (now() - lastBeat >= beatMs) {
       lastBeat = now();
@@ -892,14 +907,26 @@ export async function runSession({ open, now = Date.now, sleep = (ms) => new Pro
   return { ok: !failed, ended, ready_ms: s.readyMs ?? null, session_ms: now() - t0, jobs };
 }
 
+/** The longest one hold may ask for: a person's quiet half hour. Asked again while they are there. */
+export const HOLD_MAX_MS = 30 * 60_000;
+/** How long a wake's address asks the session to be held, in ms; null when it does not say. */
+export function holdOf(url) {
+  const m = /[?&]hold=(\d{1,6})(&|$)/.exec(String(url ?? ""));
+  return m ? Math.min(HOLD_MAX_MS, Number(m[1]) * 1000) : null;
+}
+
 /**
  * The wake door on $PORT: GET answers the state (Cloud Run's own checks), POST
  * /wake from the waker joins the session in progress or starts one, and is
  * answered in lines (x-ndjson): one when it is taken, one every beat, and the
- * last with what the session did. Anything else is refused.
+ * last with what the session did. `hold=<seconds>` keeps the session up that
+ * long with nothing happening. POST /wake?touch=1&hold=<seconds> sets the same
+ * on a session under way, or lets it go with 0; it never starts one, and
+ * answers whether there was one. Anything else is refused.
  */
-export function wakeServer({ waker, session, state = () => "asleep", log: say = log }) {
+export function wakeServer({ waker, session, state = () => "asleep", log: say = log, now = Date.now }) {
   let current = null;
+  let held = 0;
   let readyLine = null;
   const listeners = new Set();
   return createServer((req, res) => {
@@ -921,6 +948,14 @@ export function wakeServer({ waker, session, state = () => "asleep", log: say = 
       return;
     }
     req.resume();
+    const hold = holdOf(req.url);
+    if (/[?&]touch=1(&|$)/.test(req.url)) {
+      if (current && hold !== null) held = now() + hold;
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      res.end(JSON.stringify({ touched: !!current }));
+      return;
+    }
+    if (hold !== null) held = now() + hold;
     res.writeHead(200, { "content-type": "application/x-ndjson", "cache-control": "no-store" });
     const line = (o) => { try { res.write(`${JSON.stringify(o)}\n`); } catch { /* gone */ } };
     const joined = !!current;
@@ -933,7 +968,8 @@ export function wakeServer({ waker, session, state = () => "asleep", log: say = 
       beat: (o) => { for (const l of listeners) l.line(o); },
       ready: (o) => { readyLine = o; for (const l of listeners) l.line(o); },
       abandoned: () => listeners.size === 0,
-    }).finally(() => { current = null; readyLine = null; }));
+      heldUntil: () => held,
+    }).finally(() => { current = null; readyLine = null; held = 0; }));
     current.then((r) => { line({ done: true, ...r }); res.end(); }, (err) => { line({ done: true, ok: false, error: String(err?.message ?? err).slice(0, 300), jobs: [] }); res.end(); });
   });
 }
@@ -1327,9 +1363,9 @@ async function main() {
   const server = wakeServer({
     waker,
     state: () => state,
-    session: ({ beat, ready, abandoned }) => {
+    session: ({ beat, ready, abandoned, heldUntil }) => {
       const cold = wakes === 0;
-      return runSession({ open, ...windows, beat, ready, abandoned }).then((r) => ({ ...r, cold, container_ms: Date.now() - bornAt }));
+      return runSession({ open, ...windows, beat, ready, abandoned, heldUntil }).then((r) => ({ ...r, cold, container_ms: Date.now() - bornAt }));
     },
   });
   server.requestTimeout = 0;
