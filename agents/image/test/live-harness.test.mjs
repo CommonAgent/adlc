@@ -13,7 +13,7 @@ import { basename, join } from "node:path";
 import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
 import { FILE_MAX_BYTES, unreadableWhat, FILES_DIR, SHOW_MAX_BYTES, answerOne, filesForTurn, kindOf, makeLive, mediaTypeOf, networkUp, nextTurnPrompt, saveFiles, serve, sizeWords, takeAttached, turnTiming } from "../bases/tenant-harness/harness-serve.mjs";
-import { finalWordsOf, liveConfig, modelOf, partsOf, startLive as startOpencode, warmReads } from "../bases/tenant-harness/opencode-live.mjs";
+import { finalWordsOf, liveConfig, modelOf, partsOf, startLive as startOpencode, toConnect, warmReads } from "../bases/tenant-harness/opencode-live.mjs";
 import { contentOf, inputQueue, liveSession, startLive as startSdk } from "../bases/tenant-harness/claude-agent-sdk-run.mjs";
 import { timingLine } from "../http-agent.mjs";
 
@@ -260,7 +260,7 @@ test("makeLive hands the start the network to wait on, and a turn says where its
 });
 
 /** A stand-in opencode server: what startLive asks of it, recorded. */
-async function fakeOpencode() {
+async function fakeOpencode(mcp = {}) {
   const asked = [];
   let sessions = 0;
   const server = createServer((req, res) => {
@@ -270,6 +270,9 @@ async function fakeOpencode() {
       res.setHeader("content-type", "application/json");
       if (req.url === "/event") { res.setHeader("content-type", "text/event-stream"); res.write("\n"); return; }
       if (req.method === "POST" && req.url === "/session") { sessions += 1; res.end(JSON.stringify({ id: `ses_${sessions}` })); return; }
+      if (req.url === "/mcp") { res.end(JSON.stringify(mcp)); return; }
+      const m = /^\/mcp\/([^/]+)\/connect$/.exec(req.url);
+      if (m) { if (mcp[m[1]].back !== false) mcp[m[1]].status = "connected"; res.end(String(mcp[m[1]].back !== false)); return; }
       res.end("{}");
     });
   });
@@ -307,6 +310,30 @@ test("opencode: the first conversation's session and opencode's lazy parts are m
   assert.equal(oc.asked.filter((a) => a === "POST /session").length, 2);
   h.stop();
   oc.close();
+});
+
+test("opencode: an MCP server that did not answer as it started is connected before the next message, and every server's tools are read again now and then", { timeout: 20_000 }, async () => {
+  assert.deepEqual(toConnect({ a: { status: "failed" }, b: { status: "connected" }, c: { status: "disabled" }, d: { status: "needs_auth" } }), ["a"]);
+  assert.deepEqual(toConnect({ a: { status: "failed" }, b: { status: "connected" }, c: { status: "disabled" } }, true), ["a", "b"]);
+  assert.deepEqual(toConnect(null), []);
+  const mcp = { systems: { status: "failed" }, other: { status: "connected" } }, oc = await fakeOpencode(mcp), lines = [];
+  const h = await startOpencode(opencodeEnv, { spawnImpl: oc.spawnImpl, bin: "opencode", network: Promise.resolve({ up: true }), log: (l) => lines.push(l), refreshMs: 0 });
+  const s = await h.open({ title: "conversation" });
+  await s.send("hi");
+  assert.equal(mcp.systems.status, "connected");
+  const at = (x) => oc.asked.indexOf(x);
+  assert.ok(at("POST /mcp/systems/connect") >= 0 && at("POST /mcp/systems/connect") < at("POST /session/ses_1/message"), "connected before the message goes in");
+  assert.ok(!oc.asked.includes("POST /mcp/other/connect"), "one that stands is left alone");
+  assert.ok(lines.some((l) => /systems had not connected; it is connected now/.test(l)));
+  await s.send("again");
+  assert.equal(oc.asked.filter((a) => a === "POST /mcp/systems/connect").length, 1);
+  h.stop();
+  oc.close();
+  const later = await fakeOpencode({ systems: { status: "connected" } });
+  const h2 = await startOpencode(opencodeEnv, { spawnImpl: later.spawnImpl, bin: "opencode", network: Promise.resolve({ up: true }), log: () => {}, refreshMs: 40 });
+  await until(() => later.asked.includes("POST /mcp/systems/connect"));
+  h2.stop();
+  later.close();
 });
 
 /** A stand-in for the Agent SDK's prewarm and query: what is asked of it is

@@ -33,6 +33,14 @@
 // (harness-serve's: the MCP servers can be reached), so no MCP server is
 // asked for before it can answer; open() takes that session.
 //
+// ITS MCP SERVERS COME BACK. opencode connects to each once, as it starts, and
+// one that did not answer then stays failed for as long as opencode runs: an
+// agent that woke while its platform was restarting told the person it had no
+// tools, message after message (2026-12-30). So each message first looks at how
+// they stand and connects any that failed. Their tools are also read again
+// every REFRESH_MS between messages, since an agent held awake for hours would
+// otherwise go on with the list it woke with.
+//
 //   startLive(env, { log, network }) -> { open({ title }) -> session, stop(), harness, startedMs, warm }
 //   session.send(prompt, { timeoutMs }) -> { ok, text, errors, steps, tools, firstStepMs }
 import { spawn } from "node:child_process";
@@ -43,6 +51,15 @@ const { configFor, namesModel } = await import("./opencode-config.mjs").catch(()
 export const DEFAULT_PORT = 4096;
 const START_TIMEOUT_MS = 60_000;
 const TITLE = "conversation";
+/** How long a look at the MCP servers, and connecting one, may take before the message goes on without it. */
+const MCP_LOOK_MS = 3_000, MCP_CONNECT_MS = 8_000;
+/** How often the tools of the MCP servers are read again while the agent is up. */
+export const REFRESH_MS = 10 * 60_000;
+
+/** The MCP servers to connect: the ones that failed, or with `all` every one that is in use. One switched off, or waiting for a person to sign in, is left. */
+export function toConnect(status, all = false) {
+  return Object.entries(status && typeof status === "object" ? status : {}).filter(([, s]) => s?.status === "failed" || (all && s?.status === "connected")).map(([name]) => name);
+}
 
 /** What opencode makes the first time it is asked, read once while the agent
  *  wakes so that the first conversation does not wait for it: its
@@ -158,7 +175,7 @@ function watchEvents(url, headers, onEvent, log) {
  * Refuses (throws) when the model is not one the configuration names: the
  * one-shot wrapper is the path that asks opencode about other models.
  */
-export async function startLive(env, { log = (s) => process.stderr.write(`${s}\n`), spawnImpl = spawn, bin = env.HARNESS_OPENCODE_BIN || "opencode", network = null } = {}) {
+export async function startLive(env, { log = (s) => process.stderr.write(`${s}\n`), spawnImpl = spawn, bin = env.HARNESS_OPENCODE_BIN || "opencode", network = null, refreshMs = REFRESH_MS } = {}) {
   const config = liveConfig(env);
   const model = modelOf(env);
   if (!model || !namesModel(config, env.AGENT_MODEL)) throw new Error(`a live opencode takes only the host's model gateway, and ${env.AGENT_MODEL || "no model"} is not it`);
@@ -211,6 +228,18 @@ export async function startLive(env, { log = (s) => process.stderr.write(`${s}\n
     }
   }, log);
 
+  let turnsUnder = 0, connecting = null;
+  /** Connect what failed (or, with `all`, read every server's tools again). One at a time, and never throws: a message goes on with what there is. */
+  const connect = (all = false) => (connecting ??= (async () => {
+    const names = toConnect(await call("GET", "/mcp", undefined, { signal: AbortSignal.timeout(MCP_LOOK_MS) }), all);
+    await Promise.all(names.map(async (n) => {
+      const ok = await call("POST", `/mcp/${encodeURIComponent(n)}/connect`, undefined, { signal: AbortSignal.timeout(MCP_CONNECT_MS) }).then((r) => r !== false, () => false);
+      if (!all) log(`opencode-live: the MCP server ${n} had not connected; ${ok ? "it is connected now" : "it still does not answer"}`);
+    }));
+  })().catch(() => {}).finally(() => { connecting = null; }));
+  const refresh = refreshMs ? setInterval(() => { if (!turnsUnder && exited === null) void connect(true); }, refreshMs) : null;
+  refresh?.unref?.();
+
   /** A session of opencode's. A title of its own, so opencode makes no model
    *  call to write one. */
   const openSession = async (title) => {
@@ -223,8 +252,10 @@ export async function startLive(env, { log = (s) => process.stderr.write(`${s}\n
         const ac = new AbortController();
         const timer = setTimeout(() => ac.abort(), timeoutMs);
         const sent = Date.now();
+        turnsUnder += 1;
         let r;
         try {
+          await connect();
           r = await call("POST", `/session/${id}/message`, { model, parts: partsOf(prompt) }, { signal: ac.signal });
         } catch (e) {
           if (ac.signal.aborted) {
@@ -233,6 +264,7 @@ export async function startLive(env, { log = (s) => process.stderr.write(`${s}\n
           }
           return { ok: false, text: "", errors: [String(e?.message ?? e)], steps: 0, tools: [], firstStepMs: null };
         } finally {
+          turnsUnder -= 1;
           clearTimeout(timer);
         }
         const userId = r?.info?.parentID;
@@ -281,6 +313,7 @@ export async function startLive(env, { log = (s) => process.stderr.write(`${s}\n
     },
     stop() {
       unwatch();
+      if (refresh) clearInterval(refresh);
       try { child.kill("SIGTERM"); } catch { /* gone */ }
     },
   };
