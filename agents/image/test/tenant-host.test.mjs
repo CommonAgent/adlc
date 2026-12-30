@@ -12,7 +12,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import {
   MODEL_URL, PLACEHOLDER_KEY, warmWork, actsForRecord, bindDescriptor, bindingRecord, gatewayKey, canonical, directoryVar, doorAnswer, handBackToAdapter, localExecution, meshUrlOf,
   modelDoor, readBundle, readTenantFile, relayRequestOf, rosterRow, workEnv,
-  activityOf, busyOf, runSession, sessionEnd, wakeCaller, wakeServer, wakeWindows,
+  activityOf, busyOf, runSession, sessionEnd, holdOf, wakeCaller, wakeServer, wakeWindows,
   ADAPTER_BIN, ADAPTER_MODULES, adapterPlaces, credentialText, draftPathOf, relayUpdates, resolveWorkUser, settleImage, usersToAdd, workUserOf,
   hostPortOf, reachable, watchNetwork, writeNetworkFile, SESSION_RETRY, failedWords, contactsToSettle, adapterTakesNetworkWord, CONNECT_RACE_MS,
 } from "../tenant-host.mjs";
@@ -367,6 +367,47 @@ test("a session says it is ready once the adapter is up, and the wake door passe
     const lines2 = (await r2.text()).trim().split("\n").map((l) => JSON.parse(l));
     assert.ok(lines1.some((l) => l.ready === true && l.ready_ms === 900), "the first caller hears it is ready");
     assert.equal(lines2[1].ready, true, "a caller who joins after it is up hears it at once");
+  } finally { server.close(); }
+});
+
+test("a session held for its person stays up with nothing happening, sleeps once let go, and is renewed at a quiet moment", async () => {
+  const run = async (until, o = {}) => {
+    let t = 0;
+    return runSession({ now: () => t, sleep: async (ms) => { t += ms; }, idleMs: 120_000, maxMs: 3_300_000, heldUntil: () => (typeof until === "function" ? until(t) : until), open: async () => ({ readyMs: 1, agent: () => ({ jobs: new Map(), ...o.agent?.(t) }), close: async () => [] }) });
+  };
+  assert.equal((await run(0)).session_ms, 120_000, "never held: the idle window alone");
+  const held = await run(600_000);
+  assert.equal(held.ended, "idle");
+  assert.equal(held.session_ms, 720_000, "the idle window starts when the hold ends");
+  assert.equal((await run((t) => (t < 60_000 ? 1_800_000 : 60_000))).session_ms, 180_000, "let go early");
+  const long = await run(Infinity);
+  assert.equal(long.ended, "renew");
+  assert.equal(long.session_ms, 2_700_000, "ten minutes before the longest it may run");
+  assert.equal(sessionEnd({ busy: true, held: true, sinceChangeMs: 0, sinceStartMs: 3_000_000, idleMs: 120_000, maxMs: 3_300_000 }), null, "never under work");
+  assert.equal(holdOf("/wake?hold=99999"), 1_800_000);
+  assert.equal(holdOf("/wake"), null);
+});
+
+test("the wake door takes a hold with a wake, a touch sets it again, and a touch never wakes", async () => {
+  let started = 0, release, until;
+  const server = wakeServer({
+    waker: WAKER, log: () => {}, now: () => 1000,
+    session: ({ heldUntil }) => { started++; until = heldUntil; return new Promise((r) => { release = () => r({ ok: true, ended: "idle", jobs: [] }); }); },
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const post = (q) => fetch(`http://127.0.0.1:${server.address().port}/wake${q}`, { method: "POST", headers: { authorization: jwtFor({ email: WAKER }) } });
+  try {
+    assert.deepEqual(await (await post("?touch=1&hold=60")).json(), { touched: false });
+    assert.equal(started, 0);
+    const one = await post("?hold=60");
+    assert.equal(until(), 61_000);
+    assert.deepEqual(await (await post("?touch=1&hold=600")).json(), { touched: true });
+    assert.equal(until(), 601_000);
+    await post("?touch=1&hold=0");
+    assert.equal(until(), 1000);
+    release();
+    await one.text();
+    assert.equal(started, 1);
   } finally { server.close(); }
 });
 
