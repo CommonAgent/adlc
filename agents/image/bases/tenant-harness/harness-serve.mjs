@@ -11,6 +11,7 @@
 // delivered.
 //
 //   GET  /health            200 when it can take a message
+//   GET  /file?name=<name>  one file a turn made, by the name its answer lists in `delivered`
 //   POST /attach            multipart/form-data, the files a message carries:
 //                           each saved in the harness's workspace under its own
 //                           name; answers {files: [where each was put]}
@@ -72,10 +73,10 @@
 //     the model door (ANTHROPIC_BASE_URL) and, once the person connected
 //     something, the egress door as HTTPS_PROXY with the keys' settings.
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
-import { extname, join, relative } from "node:path";
+import { basename, extname, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const ANSWER_FILE = "answer.md";
@@ -652,6 +653,17 @@ export function filesIn(jobDir) {
   return out;
 }
 
+/** The names a turn's files are listed and asked for by: the job's own id before each, so two conversations' files of one name are two. */
+export const deliveredNames = (jobDir) => filesIn(jobDir).map((f) => `${basename(jobDir)}~${f.path.slice(OUT_DIR.length + 1)}`);
+
+/** Where a listed file is; null for a name that is none a turn made: outside its job's out folder, a link, or not there. */
+export function deliveredFile(jobs, name) {
+  const m = /^([a-z0-9]+-[0-9a-f]{6})~(.+)$/.exec(String(name ?? ""));
+  if (!m) return null;
+  const out = join(jobs, m[1], OUT_DIR), path = join(out, m[2]);
+  try { const real = realpathSync(path); return real.startsWith(realpathSync(out) + sep) && statSync(real).isFile() ? real : null; } catch { return null; }
+}
+
 /** Run the harness once; resolves {code, stdout, stderr}. */
 export function runHarness(bin, prompt, env, { timeoutMs, spawnImpl = spawn } = {}) {
   return new Promise((resolve) => {
@@ -931,14 +943,14 @@ export async function answerOne(text, env = process.env, { run = runHarness, now
   // filed as an answer so far goes in front of the question, whole.
   const question = questionOf(jobDir, FS);
   if (question) {
-    return { status: 200, body: { reply: withNotes([filed, question].filter(Boolean).join("\n\n"), notes), needs_input: true, files: filesIn(jobDir), timing } };
+    return { status: 200, body: { reply: withNotes([filed, question].filter(Boolean).join("\n\n"), notes), needs_input: true, files: filesIn(jobDir), delivered: deliveredNames(jobDir), timing } };
   }
   const reply = (filed || printed).slice(0, MAX_REPLY);
   if (r.code !== 0 && !filed) {
     say("ERROR", `the harness ended without an answer (exit ${r.code}): ${String(r.stderr).slice(-2000)}`);
     return { status: 502, body: { error: reply || `The harness stopped without an answer (exit ${r.code}).` } };
   }
-  return { status: 200, body: { reply: withNotes(reply || "The work finished and wrote no answer.", notes), files: filesIn(jobDir), timing } };
+  return { status: 200, body: { reply: withNotes(reply || "The work finished and wrote no answer.", notes), files: filesIn(jobDir), delivered: deliveredNames(jobDir), timing } };
 }
 
 /** The files the earlier turns of a conversation carried, as placeConversation
@@ -990,6 +1002,12 @@ export function serve(env = process.env) {
   const server = createServer((req, res) => {
     const send = (status, body) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
     if (req.method === "GET" && req.url === "/health") return send(200, { ok: true, busy, ...(live ? { live: { harness: live.stats.harness, started_ms: live.stats.startedMs, network_wait_ms: live.stats.networkMs, warm: live.stats.warm, failed: live.stats.failed, sessions: live.live() } } : {}) });
+    if (req.method === "GET" && String(req.url).startsWith("/file?")) {
+      const path = deliveredFile(places(env).jobs, new URLSearchParams(String(req.url).slice("/file?".length)).get("name"));
+      if (!path) return send(404, { error: "no turn made a file of that name" });
+      res.writeHead(200, { "content-type": "application/octet-stream", "content-length": statSync(path).size });
+      return void createReadStream(path).pipe(res);
+    }
     if (req.method === "POST" && req.url === "/attach") {
       const chunks = [];
       let size = 0;
@@ -1013,7 +1031,7 @@ export function serve(env = process.env) {
       });
       return;
     }
-    if (req.method !== "POST" || req.url !== "/message") return send(404, { error: "GET /health, POST /attach or POST /message" });
+    if (req.method !== "POST" || req.url !== "/message") return send(404, { error: "GET /health, GET /file, POST /attach or POST /message" });
     let raw = "";
     req.on("data", (d) => { raw += d; if (raw.length > MAX_BODY) req.destroy(); });
     req.on("end", async () => {
