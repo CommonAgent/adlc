@@ -45,6 +45,7 @@
 //   session.send(prompt, { timeoutMs }) -> { ok, text, errors, steps, tools, firstStepMs }
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { request as httpRequest } from "node:http";
 // Beside this file in the image; in the repository it lives with the wrapper, in agentmesh-harness.
 const { configFor, namesModel } = await import("./opencode-config.mjs").catch(() => import("../agentmesh-harness/opencode-config.mjs"));
 
@@ -206,9 +207,21 @@ export async function startLive(env, { log = (s) => process.stderr.write(`${s}\n
   child.on("exit", (code, signal) => { exited = signal ?? code; log(`opencode-live: opencode serve stopped (${exited})`); });
   const startedMs = Date.now() - began;
 
+  // Asked with node's own http and not fetch: opencode answers a message when
+  // the turn is over, and fetch gives up on an answer that has not begun in
+  // 300 seconds, so every turn over five minutes was lost (dev, 2026-12-31).
+  // Only the caller's signal ends a call.
   const call = async (method, path, body, { signal } = {}) => {
-    const r = await fetch(`${url}${path}`, { method, headers: { ...headers, ...(body ? { "content-type": "application/json" } : {}) }, body: body ? JSON.stringify(body) : undefined, signal });
-    const t = await r.text();
+    const data = body ? JSON.stringify(body) : null;
+    const r = await new Promise((resolve, reject) => {
+      const req = httpRequest(`${url}${path}`, { method, headers: { ...headers, ...(data ? { "content-type": "application/json", "content-length": Buffer.byteLength(data) } : {}) }, signal }, (res) => {
+        const chunks = [];
+        res.on("data", (d) => chunks.push(d)).on("error", reject).on("end", () => resolve({ status: res.statusCode, ok: res.statusCode >= 200 && res.statusCode < 300, text: Buffer.concat(chunks).toString("utf8") }));
+      });
+      req.on("error", reject);
+      req.end(data ?? undefined);
+    });
+    const t = r.text;
     let j = null;
     try { j = t ? JSON.parse(t) : null; } catch { /* words */ }
     if (!r.ok) throw new Error(`opencode ${method} ${path.split("?")[0]} answered ${r.status}: ${String(t).slice(0, 300)}`);
