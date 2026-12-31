@@ -1003,7 +1003,7 @@ export function serve(env = process.env) {
     const send = (status, body) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
     if (req.method === "GET" && req.url === "/health") return send(200, { ok: true, busy, ...(live ? { live: { harness: live.stats.harness, started_ms: live.stats.startedMs, network_wait_ms: live.stats.networkMs, warm: live.stats.warm, failed: live.stats.failed, sessions: live.live() } } : {}) });
     if (req.method === "GET" && String(req.url).startsWith("/file?")) {
-      const path = deliveredFile(places(env).jobs, new URL(req.url, "http://127.0.0.1").searchParams.get("name"));
+      const path = deliveredFile(places(env).jobs, new URLSearchParams(String(req.url).slice("/file?".length)).get("name"));
       if (!path) return send(404, { error: "no turn made a file of that name" });
       res.writeHead(200, { "content-type": "application/octet-stream", "content-length": statSync(path).size });
       return void createReadStream(path).pipe(res);
