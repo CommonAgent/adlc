@@ -260,7 +260,7 @@ test("makeLive hands the start the network to wait on, and a turn says where its
 });
 
 /** A stand-in opencode server: what startLive asks of it, recorded. */
-async function fakeOpencode(mcp = {}) {
+async function fakeOpencode(mcp = {}, { slowMs = 0 } = {}) {
   const asked = [];
   let sessions = 0;
   const server = createServer((req, res) => {
@@ -273,6 +273,7 @@ async function fakeOpencode(mcp = {}) {
       if (req.url === "/mcp") { res.end(JSON.stringify(mcp)); return; }
       const m = /^\/mcp\/([^/]+)\/connect$/.exec(req.url);
       if (m) { if (mcp[m[1]].back !== false) mcp[m[1]].status = "connected"; res.end(String(mcp[m[1]].back !== false)); return; }
+      if (slowMs && req.method === "POST" && req.url.endsWith("/message")) { setTimeout(() => res.end("{}"), slowMs); return; }
       res.end("{}");
     });
   });
@@ -310,6 +311,20 @@ test("opencode: the first conversation's session and opencode's lazy parts are m
   assert.equal(oc.asked.filter((a) => a === "POST /session").length, 2);
   h.stop();
   oc.close();
+});
+
+test("opencode: a turn is not asked for with fetch, which gives up on an answer that has not begun in five minutes, and the caller's time still ends it", { timeout: 20_000 }, async () => {
+  const oc = await fakeOpencode({}, { slowMs: 600 }), was = globalThis.fetch;
+  globalThis.fetch = (u, ...a) => (/\/message$/.test(String(u)) ? Promise.reject(new Error("asked with fetch")) : was(u, ...a));
+  try {
+    const h = await startOpencode(opencodeEnv, { spawnImpl: oc.spawnImpl, bin: "opencode", network: Promise.resolve({ up: true }), log: () => {}, refreshMs: 0 });
+    const s = await h.open({ title: "conversation" }), r = await s.send("take your time");
+    assert.deepEqual(r.errors, []);
+    const late = await s.send("too long", { timeoutMs: 150 });
+    assert.equal(late.timedOut, true);
+    assert.ok(oc.asked.includes("POST /session/ses_1/abort"));
+    h.stop();
+  } finally { globalThis.fetch = was; oc.close(); }
 });
 
 test("opencode: an MCP server that did not answer as it started is connected before the next message, and every server's tools are read again now and then", { timeout: 20_000 }, async () => {
