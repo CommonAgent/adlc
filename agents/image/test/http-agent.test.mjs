@@ -392,12 +392,12 @@ test("an agent that does not say asks is never read as asking", async () => {
   assert.ok(!existsSync(join(j.jobDir, "question.md")));
 });
 
-test("a harness's file is shown by its own name, without the job's id its server lists it by", async () => {
+test("a harness's file is shown by its own name, without the job's id its server lists it by, and its lists of files are left out", async () => {
   const { createServer } = await import("node:http");
   const id = "mh2k9x-0a1b2c", server = createServer((req, res) => {
     if (req.url === "/health") return res.end("{}");
     if (req.url.startsWith("/file?")) { const n = new URL(req.url, "http://x").searchParams.get("name"); res.writeHead(n === `${id}~segment-purpose.md` ? 200 : 404); return res.end("# Why"); }
-    req.resume(); req.on("end", () => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ reply: "Done.", delivered: [`${id}~segment-purpose.md`, `${id}~gone.md`] })); });
+    req.resume(); req.on("end", () => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ reply: "Done.", delivered: [`${id}~segment-purpose.md`, `${id}~pieces.json`, `${id}~job-manifest.json`, `${id}~gone.md`] })); });
   });
   await new Promise((go) => server.listen(0, "127.0.0.1", go));
   try {

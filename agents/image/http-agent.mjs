@@ -662,6 +662,9 @@ function progress(jobDir, words, secrets) {
 
 // ── one message ───────────────────────────────────────────────────────────
 
+/** The lists an agent writes of its own files, for the programs that carry them: no work of its own, so never handed over beside it. */
+const LISTS = /(^|[~/])(pieces|job-manifest)\.json$/;
+
 /**
  * One message in, one reply out. Returns what one-message.mjs's runOne
  * returns: the outcome, with the reply. Refuses (Refusal) only before any
@@ -817,7 +820,7 @@ export async function answerOne(env = process.env, { pollMs = POLL_MS, startWait
     // The files it delivered, into the job's out/, listed as pieces.
     const failed = [];
     const used = new Set();
-    for (const name of listed.filter((n) => typeof n === "string" && n).slice(0, 64)) {
+    for (const name of listed.filter((n) => typeof n === "string" && n && !LISTS.test(n)).slice(0, 64)) {
       // A harness's server lists each by its job's id and its name (harness-serve.mjs): the person is shown the name.
       const shown = name.replace(/^[a-z0-9]+-[0-9a-f]{6}~/, "");
       let file = safeName(shown);
