@@ -175,3 +175,21 @@ test("harness-serve: a conversation over the limit is refused in words and the h
   assert.match(a.body.error, /201 turns/);
   assert.equal(ran, false);
 });
+
+// ── the files a turn made ───────────────────────────────────────────────────
+
+test("harness-serve: a turn's files are listed by name and handed over one by one, and nothing else on the machine is", async () => {
+  const env = serveEnv(), bin = join(env.HARNESS_JOBS, "..", "h.mjs");
+  writeFileSync(bin, `import { mkdirSync, writeFileSync } from "node:fs"; const d = process.env.MESH_JOB_DIR; mkdirSync(d + "/out/tables", { recursive: true }); writeFileSync(d + "/out/segment purpose.md", "# Why"); writeFileSync(d + "/out/tables/list.csv", "a,b"); writeFileSync(d + "/answer.md", "Done.");`);
+  const server = serve.serve({ ...env, AGENT_HARNESS_BIN: bin, HARNESS_PORT: "0" });
+  try {
+    await new Promise((go) => (server.listening ? go() : server.once("listening", go)));
+    const at = `http://127.0.0.1:${server.address().port}`, a = await (await fetch(`${at}/message`, { method: "POST", body: JSON.stringify({ text: "go" }) })).json();
+    assert.equal(a.reply, "Done.");
+    const names = a.delivered.map((n) => n.replace(/^[a-z0-9]+-[0-9a-f]{6}~/, "")).sort();
+    assert.deepEqual(names, ["segment purpose.md", "tables/list.csv"]);
+    const get = (name) => fetch(`${at}/file?name=${encodeURIComponent(name)}`), mine = a.delivered.find((n) => n.endsWith("purpose.md")), id = mine.split("~")[0];
+    assert.equal(await (await get(mine)).text(), "# Why");
+    for (const bad of [`${id}~../answer.md`, `${id}~nothing.md`, "../../etc/passwd", `${id}~../../../h.mjs`, ""]) assert.equal((await get(bad)).status, 404, bad);
+  } finally { server.close(); }
+});

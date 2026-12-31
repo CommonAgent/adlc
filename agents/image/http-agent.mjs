@@ -818,17 +818,19 @@ export async function answerOne(env = process.env, { pollMs = POLL_MS, startWait
     const failed = [];
     const used = new Set();
     for (const name of listed.filter((n) => typeof n === "string" && n).slice(0, 64)) {
-      let file = safeName(name);
-      for (let i = 2; used.has(file); i++) file = `${i}-${safeName(name)}`;
+      // A harness's server lists each by its job's id and its name (harness-serve.mjs): the person is shown the name.
+      const shown = name.replace(/^[a-z0-9]+-[0-9a-f]{6}~/, "");
+      let file = safeName(shown);
+      for (let i = 2; used.has(file); i++) file = `${i}-${safeName(shown)}`;
       used.add(file);
       const to = join(where.jobOut, file);
       try {
         const d = await call({ port: answers.port, path: fillPath(answers.files.get, { thread, name }), headers: auth, timeoutMs: Math.max(1000, Math.min(300_000, deadline + MARGIN_MS / 2 - now())), toFile: to });
         if (!ok(d)) throw new Error(`HTTP ${d.status}`);
-        pieces.push({ name: file, step: "answer", path: `out/${file}`, media_type: mediaTypeOf(name, d.headers["content-type"]), about: `${name}, a file the agent delivered.` });
+        pieces.push({ name: file, step: "answer", path: `out/${file}`, media_type: mediaTypeOf(shown, d.headers["content-type"]), about: `${shown}, a file the agent delivered.` });
       } catch (err) {
         try { unlinkSync(to); } catch { /* never written */ }
-        failed.push(`${name} (${err?.message ?? err})`);
+        failed.push(`${shown} (${err?.message ?? err})`);
       }
     }
     if (failed.length) notes.push(`These files it delivered could not be fetched: ${failed.join("; ")}.`);

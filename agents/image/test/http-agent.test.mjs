@@ -391,3 +391,24 @@ test("an agent that does not say asks is never read as asking", async () => {
   assert.equal(r.status, "answered");
   assert.ok(!existsSync(join(j.jobDir, "question.md")));
 });
+
+test("a harness's file is shown by its own name, without the job's id its server lists it by", async () => {
+  const { createServer } = await import("node:http");
+  const id = "mh2k9x-0a1b2c", server = createServer((req, res) => {
+    if (req.url === "/health") return res.end("{}");
+    if (req.url.startsWith("/file?")) { const n = new URL(req.url, "http://x").searchParams.get("name"); res.writeHead(n === `${id}~segment-purpose.md` ? 200 : 404); return res.end("# Why"); }
+    req.resume(); req.on("end", () => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ reply: "Done.", delivered: [`${id}~segment-purpose.md`, `${id}~gone.md`] })); });
+  });
+  await new Promise((go) => server.listen(0, "127.0.0.1", go));
+  try {
+    const root = tmp("harness-files-"), jobDir = join(root, "job"), port = server.address().port;
+    const j = await job({ message: { text: "go" }, answers: { port, start: null, health: "/health", token: null, ask: { method: "POST", path: "/message", body: { text: "{text}" } }, reply: "reply", files: { list: "delivered", get: "/file?name={name}" }, working: null, attach: null } });
+    const r = await answerOne(j.env, { pollMs: 50 });
+    assert.equal(r.status, "answered");
+    const pieces = JSON.parse(read(join(j.jobDir, "pieces.json")));
+    assert.deepEqual(pieces.map((p) => [p.name, p.media_type]), [["segment-purpose.md", "text/markdown"]]);
+    assert.equal(read(join(j.jobDir, "out", "segment-purpose.md")), "# Why");
+    assert.match(r.reply, /could not be fetched: gone\.md/);
+    void jobDir;
+  } finally { server.close(); }
+});
