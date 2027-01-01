@@ -538,6 +538,31 @@ export const CHAT_INLINE_MAX_BYTES = 64 * 1024;
 
 const bodyOf = (text) => String(text ?? "").replace(/^﻿/, "").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "").replace(/\r\n/g, "\n").trim();
 
+// ── the agent's setup (skills/agent-setup/SKILL.md) ─────────────────────────
+// An agent installed from the platform carries a setup skill: who it is, how
+// it works, its organization's rules, its systems and people. A try of an
+// outside plugin does not carry one. So its being there is what says this is
+// an agent at work and not a try (2026-12-31, agent cleanup contract, 7). Its
+// body goes in the prompt whole, once, and is never something to go and read.
+// Its front matter may say metadata reads-skills: "read_skill": the agent
+// reads a skill with the read_skill tool, which lists them, so the prompt
+// lists none and names no folder.
+export const SETUP_SKILL = "agent-setup";
+/** A setup this large is said in the log; it is kept whole all the same. */
+export const SETUP_WARN_BYTES = 32 * 1024;
+
+/** The setup the package carries: {body, readSkill, bytes}; null when it has
+ *  none, or its body is empty. */
+export function agentSetupOf(pkg, read = (f) => readFileSync(f, "utf8")) {
+  let text;
+  try { text = read(join(pkg, "skills", SETUP_SKILL, "SKILL.md")); } catch { return null; }
+  const body = bodyOf(text);
+  if (!body) return null;
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(String(text).replace(/^\uFEFF/, ""))?.[1] ?? "";
+  const readSkill = /^[ \t]*reads-skills:[ \t]*["']?read_skill["']?[ \t]*$/m.test(fm);
+  return { body, readSkill, bytes: Buffer.byteLength(body) };
+}
+
 /** The starting instructions of a chat agent: every skill the plugin carries,
  *  whole, under its name and what it is for; null when it carries none or
  *  they are too large to carry on every call. */
@@ -595,19 +620,29 @@ export function conversationInline(jobDir, conversation) {
  *  goes, and the person's words last. The same for every harness. A chat
  *  agent's (`chat`: its skills already in its instructions, the conversation
  *  inline when it fits) says so, and asks for the reply in words. */
-export function framedPrompt({ label, pkg, jobDir, text, skills, turns = 0, chat = null, files = [] }) {
-  const list = skills.length
-    ? skills.map((s) => `- ${s.name}${s.description ? `: ${s.description}` : ""}`).join("\n")
+export function framedPrompt({ label, pkg, jobDir, text, skills, turns = 0, chat = null, files = [], setup = null }) {
+  // An agent at work (a chat has its skills as instructions, or reads them as before) has
+  // its setup whole in the prompt: it is not listed as a skill, and nothing
+  // sends the agent to read it.
+  const atWork = !!setup && !chat;
+  const listed = atWork ? skills.filter((s) => s.name !== SETUP_SKILL) : skills;
+  const list = listed.length
+    ? listed.map((s) => `- ${s.name}${s.description ? `: ${s.description}` : ""}`).join("\n")
     : "(none)";
+  // One way to read a skill, and the skills listed once: read_skill lists
+  // them itself, so with it the prompt lists none and names no folder.
   const skillLines = chat?.instructions
     ? ["Its skills are already in your starting instructions, whole: follow them there, and never open a skill file to read one.", ""]
-    : [
-      `Its skills are in ${pkg}/skills. Each folder has a SKILL.md that says when to use it and how. Before you act, read the SKILL.md of each skill that fits the request, and follow it.`,
-      "",
-      "Its skills:",
-      list,
-      "",
-    ];
+    : setup?.readSkill
+      ? ["Read a skill with read_skill before you work from it.", ""]
+      : [
+        `Its skills are in ${pkg}/skills. Each folder has a SKILL.md that says when to use it and how. Before you act, read the SKILL.md of each skill that fits the request, and follow it.`,
+        "",
+        "Its skills:",
+        list,
+        "",
+      ];
+  const setupLines = atWork ? ["Your setup, whole. It is who you are and how you work, your organization's rules, and your systems and people:", "", setup.body, "", "End of your setup.", ""] : [];
   // The asking lines come with the conversation's words (conversationWords for no earlier turns is those alone).
   const conversationLines = chat?.conversation ? [...chat.conversation, ...conversationWords(jobDir, 0)] : conversationWords(jobDir, turns);
   const answerLine = chat
@@ -616,10 +651,13 @@ export function framedPrompt({ label, pkg, jobDir, text, skills, turns = 0, chat
   // A chat agent is a person's own agent (package.ts in the AgentMesh repository), not a plugin being tried.
   const who = chat
     ? `You are ${label || "this agent"}, the person's own agent on AgentMesh: you work for the person writing to you. You work as the plugin at ${pkg}.`
-    : `You are ${label || "this plugin"}, being tried on AgentMesh. You work as the plugin at ${pkg}.`;
+    : atWork
+      ? `You are ${label || "this agent"}. You work for the organization your setup names. You work as the plugin at ${pkg}.`
+      : `You are ${label || "this plugin"}, being tried on AgentMesh. You work as the plugin at ${pkg}.`;
   return [
     who,
     "",
+    ...setupLines,
     ...skillLines,
     `Work in ${jobDir} and /tmp, and nowhere else.`,
     "",
@@ -882,6 +920,8 @@ export async function answerOne(text, env = process.env, { run = runHarness, now
   // A chat agent (HARNESS_CHAT=1): its skills as its starting instructions
   // and the conversation in the prompt.
   const isChat = env.HARNESS_CHAT === "1";
+  const setup = agentSetupOf(pkg);
+  if (setup && setup.bytes > SETUP_WARN_BYTES) say("WARN", `the agent's setup is ${setup.bytes} bytes (over ${SETUP_WARN_BYTES}); it is in the prompt whole, and every turn carries it`);
   const chatOf = (instructions) => (isChat ? { instructions, conversation: conversationInline(jobDir, checkedConversation) } : null);
   const began = now();
   let r;
@@ -898,7 +938,7 @@ export async function answerOne(text, env = process.env, { run = runHarness, now
     // conversation earlier is one the person may ask about now.
     const eft = filesForTurn(earlierFiles(jobDir, turns), { attach: true, showMax: showMaxOf(env) - ft.shownBytes, textOf: pdfToText, earlier: true });
     const withFiles = (words, shown) => (shown.length ? { text: words, files: shown } : words);
-    const seed = withFiles(framedPrompt({ label: env.HARNESS_LABEL || "", pkg, jobDir, text, skills: skillsOf(pkg), turns, chat, files: [...eft.lines, ...ft.lines] }), [...eft.shown, ...ft.shown]);
+    const seed = withFiles(framedPrompt({ label: env.HARNESS_LABEL || "", pkg, jobDir, text, skills: skillsOf(pkg), setup, turns, chat, files: [...eft.lines, ...ft.lines] }), [...eft.shown, ...ft.shown]);
     const next = withFiles(nextTurnPrompt({ jobDir, text, chat: isChat, files: ft.lines }), ft.shown);
     notes = ft.notes;
     try {
@@ -920,7 +960,7 @@ export async function answerOne(text, env = process.env, { run = runHarness, now
     const ft = filesForTurn(files, { attach: false, showMax: showMaxOf(env), textOf: pdfToText });
     const eft = filesForTurn(earlierFiles(jobDir, turns), { attach: false, textOf: pdfToText, earlier: true });
     notes = ft.notes;
-    const prompt = framedPrompt({ label: env.HARNESS_LABEL || "", pkg, jobDir, text, skills: skillsOf(pkg), turns, chat, files: [...eft.lines, ...ft.lines] });
+    const prompt = framedPrompt({ label: env.HARNESS_LABEL || "", pkg, jobDir, text, skills: skillsOf(pkg), setup, turns, chat, files: [...eft.lines, ...ft.lines] });
     const childEnv = {
       ...harnessEnv(env, p, instructionsFile),
       MESH_JOB_DIR: jobDir, MESH_JOB_OUT: join(jobDir, OUT_DIR),
